@@ -1,0 +1,233 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  DATEI:     zgeo.goh  -  Geometrie: Blickrichtung, Perspektive, Treffer
+ *
+ *  Gerechnet wird ganzzahlig. Der Wuerfel reicht auf jeder Achse von -ONE
+ *  bis +ONE; sin und cos sind mit TRIG malgenommen. Nach dem Drehen zeigt
+ *  x nach rechts, y nach oben und z zum Betrachter.
+ *
+ *  Auch diese Datei laesst sich auf dem PC pruefen (tools/pruefe_kern.c).
+ *
+ ***********************************************************************/
+
+#pragma code_seg("CoreCode")
+
+#define ONE         4096                /* halbe Kantenlaenge */
+#define TRIG_BITS   14
+#define TRIG        16384               /* sin 90 Grad */
+#define EYE         (6 * ONE)           /* Abstand des Auges von der Mitte */
+
+/* sin fuer 0 bis 90 Grad, mal 16384 */
+static const sword sinTab[91] = {
+        0,   286,   572,   857,  1143,  1428,  1713,  1997,  2280,  2563,
+     2845,  3126,  3406,  3686,  3964,  4240,  4516,  4790,  5063,  5334,
+     5604,  5872,  6138,  6402,  6664,  6924,  7182,  7438,  7692,  7943,
+     8192,  8438,  8682,  8923,  9162,  9397,  9630,  9860, 10087, 10311,
+    10531, 10749, 10963, 11174, 11381, 11585, 11786, 11982, 12176, 12365,
+    12551, 12733, 12911, 13085, 13255, 13421, 13583, 13741, 13894, 14044,
+    14189, 14330, 14466, 14598, 14726, 14849, 14968, 15082, 15191, 15296,
+    15396, 15491, 15582, 15668, 15749, 15826, 15897, 15964, 16026, 16083,
+    16135, 16182, 16225, 16262, 16294, 16322, 16344, 16362, 16374, 16382,
+    16384
+};
+
+/* Blick: um die senkrechte Achse gedreht und nach vorn gekippt (Grad) */
+static sword   sYaw = YAW0, sPitch = PITCH0;
+static sword   vm[3][3];                /* wohin zeigt Achse k? vm[k][x,y,z] */
+static sword   sCx, sCy;                /* Mitte des Bildes */
+static sword   sFocal;                  /* Massstab, siehe SetupView */
+
+/* Drehung in Arbeit: Achse sTurnK, Ebenen sTurnLo bis sTurnHi, Winkel sAng */
+static Boolean sTurnOn;
+static word    sTurnK, sTurnLo, sTurnHi;
+static sword   sAng;
+
+/* a * b / 16384 */
+#define MULT(a, b)  ((sword) (((sdword) (a) * (b)) >> TRIG_BITS))
+
+/* sin fuer jeden ganzen Winkel */
+static sword
+ISin(sword w)
+{
+    w %= 360;
+    if (w < 0) w += 360;
+    if (w <= 90)  return sinTab[w];
+    if (w <= 180) return sinTab[180 - w];
+    if (w <= 270) return -sinTab[w - 180];
+    return -sinTab[360 - w];
+}
+#define ICos(w)     ISin((w) + 90)
+
+/***********************************************************************
+ *              SetupView
+ ***********************************************************************
+ * ZWECK:       Blickmatrix und Massstab neu berechnen.
+ * PARAMETER:   side  Seite des quadratischen Bildes in Punkten
+ *              back  TRUE = genau von der anderen Seite gesehen
+ * HINWEIS:     Die Ecken liegen sqrt(3) von der Mitte entfernt; in dieser
+ *              Perspektive erscheint das als 1,81 halbe Kanten. So passt
+ *              der Wuerfel in jeder Lage und bei jeder Drehung hinein.
+ ***********************************************************************/
+static void
+SetupView(sword side, Boolean back)
+{
+    sword sy = ISin(sYaw), cy = ICos(sYaw);
+    sword sp = ISin(sPitch), cp = ICos(sPitch);
+
+    if (back) {                         /* 180 Grad weiter, Neigung umgekehrt */
+        sy = -sy;
+        cy = -cy;
+        sp = -sp;
+    }
+
+    vm[0][0] = cy;   vm[0][1] = MULT(sy, sp);   vm[0][2] = -MULT(sy, cp);
+    vm[1][0] = 0;    vm[1][1] = cp;             vm[1][2] = sp;
+    vm[2][0] = sy;   vm[2][1] = -MULT(cy, sp);  vm[2][2] = MULT(cy, cp);
+    sCx = sCy = side / 2;
+    sFocal = (sword) ((sdword) (side / 2 - 3) * 6 * 100 / 181);
+}
+
+/* Punkt mit Perspektive auf die Bildebene bringen */
+static void
+Project(sword x, sword y, sword z, Point *p)
+{
+    sword w = EYE - z;
+
+    p->P_x = sCx + (sword) ((sdword) x * sFocal / w);
+    p->P_y = sCy - (sword) ((sdword) y * sFocal / w);
+}
+
+/* Kante e (0 bis sN) der Ebenen auf ihrer Achse */
+static sword
+EdgePos(word e)
+{
+    return (sword) ((sdword) e * (2 * ONE) / sN) - ONE;
+}
+
+/* Richtungen der drei Achsen fuer eine Schicht, die um Achse k schon um
+ * ang Grad gedreht ist */
+static void
+SlabAxes(word k, sword ang, sword m[3][3])
+{
+    word  u = AX1(k), v = AX2(k), r;
+    sword s = ISin(ang), c = ICos(ang);
+
+    for (r = 0; r < 3; r++) {
+        m[k][r] = vm[k][r];
+        m[u][r] = MULT(vm[u][r], c) + MULT(vm[v][r], s);
+        m[v][r] = MULT(vm[v][r], c) - MULT(vm[u][r], s);
+    }
+}
+
+/* Sieht man die Flaeche? pt = ihre Ecken (u-,v-), (u+,v-), (u+,v+), ... */
+static Boolean
+FaceVisible(const Point *pt, word side)
+{
+    sdword a;
+
+    a = (sdword) (pt[1].P_x - pt[0].P_x) * (pt[2].P_y - pt[0].P_y) -
+        (sdword) (pt[2].P_x - pt[0].P_x) * (pt[1].P_y - pt[0].P_y);
+    return side ? a < 0 : a > 0;
+}
+
+/* Ecke (x, y) auf der Flaeche f des ruhenden Wuerfels */
+static void
+FacePoint(word f, sword x, sword y, Point *p)
+{
+    word  a = f >> 1, u = AX1(a), v = AX2(a), r;
+    sword c[3];
+
+    for (r = 0; r < 3; r++) {
+        c[r] = ((f & 1) ? vm[a][r] : -vm[a][r]) / (TRIG / ONE) +
+               MULT(vm[u][r], x) + MULT(vm[v][r], y);
+    }
+    Project(c[0], c[1], c[2], p);
+}
+
+/* Die vier Ecken eines Rechtecks auf Flaeche f */
+static void
+FaceQuad(word f, sword x0, sword y0, sword x1, sword y1, Point *q)
+{
+    FacePoint(f, x0, y0, q);
+    FacePoint(f, x1, y0, q + 1);
+    FacePoint(f, x1, y1, q + 2);
+    FacePoint(f, x0, y1, q + 3);
+}
+
+/* Liegt (x, y) im Viereck? Die Drehrichtung ist wie bei FaceVisible */
+static Boolean
+InQuad(const Point *q, word side, sword x, sword y)
+{
+    word   i, n;
+    sdword a;
+
+    for (i = 0; i < 4; i++) {
+        n = (i + 1) & 3;
+        a = (sdword) (q[n].P_x - q[i].P_x) * (y - q[i].P_y) -
+            (sdword) (x - q[i].P_x) * (q[n].P_y - q[i].P_y);
+        if (side ? a > 0 : a < 0) return FALSE;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *              PickSticker
+ ***********************************************************************
+ * ZWECK:       Welcher Aufkleber liegt unter dem Mauszeiger?
+ * PARAMETER:   x, y       Punkt im Bild
+ *              f, i, j    Ergebnis, siehe zkern.goh
+ * RUECKGABE:   FALSE = daneben
+ ***********************************************************************/
+static Boolean
+PickSticker(sword x, sword y, word *f, word *i, word *j)
+{
+    Point q[4];
+    word  g, a, b;
+
+    for (g = 0; g < 6; g++) {
+        FaceQuad(g, -ONE, -ONE, ONE, ONE, q);
+        if (!FaceVisible(q, g & 1) || !InQuad(q, g & 1, x, y)) continue;
+        for (a = 0; a < sN; a++) {
+            /* erst der ganze Streifen, dann das Feld darin */
+            FaceQuad(g, EdgePos(a), -ONE, EdgePos(a + 1), ONE, q);
+            if (!InQuad(q, g & 1, x, y)) continue;
+            for (b = 0; b < sN; b++) {
+                FaceQuad(g, EdgePos(a), EdgePos(b), EdgePos(a + 1), EdgePos(b + 1), q);
+                if (InQuad(q, g & 1, x, y)) {
+                    *f = g;
+                    *i = a;
+                    *j = b;
+                    return TRUE;
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *              FaceByName
+ ***********************************************************************
+ * ZWECK:       Flaeche zu einer Taste, so wie der Wuerfel gerade steht:
+ *              "vorn" ist die Seite, die am meisten zu uns zeigt.
+ * PARAMETER:   n   0 oben, 1 unten, 2 links, 3 rechts, 4 vorn, 5 hinten
+ ***********************************************************************/
+static word
+FaceByName(word n)
+{
+    /* vorn und rechts je Vierteldrehung des Blicks */
+    static const byte front[4] = { 5, 0, 4, 1 };
+    static const byte right[4] = { 1, 5, 0, 4 };
+    sword y = sYaw + 45;
+    word  q;
+
+    if (n < 2) return 3 - n;
+    y %= 360;
+    if (y < 0) y += 360;
+    q = y / 90;
+    if (n < 4) return n == 3 ? right[q] : right[q] ^ 1;
+    return n == 4 ? front[q] : front[q] ^ 1;
+}
+
+#pragma code_seg()

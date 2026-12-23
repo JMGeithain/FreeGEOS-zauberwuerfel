@@ -1,0 +1,26 @@
+Vorschlag für die Hilfedatei "Zauberwürfel Hilfe" (USERDATA\HELP)
+Das Programm ruft den Kontext TOC auf ("?" in der Titelleiste und F1).
+
+--- Kontext: TOC ---
+
+ZAUBERWÜRFEL
+
+Ziel ist, dass jede Seite wieder nur eine Farbe zeigt. Wählen Sie unten links
+die Zahl der Ebenen, 2 bis 12, und dann "Mischen". Die Zeit läuft ab dem ersten
+Zug.
+
+Drehen: Ziehen Sie an einem Stein, und seine Ebene folgt der Maus. Lassen Sie
+kurz nach dem Anfang los, schnappt sie zurück.
+
+Ansicht: Ziehen Sie neben dem Würfel oder mit der rechten Maustaste. Das kleine
+Bild zeigt die Rückseite; ein Klick darauf dreht den Würfel dorthin. V stellt
+die normale Ansicht her.
+
+Tasten: U D L R F B drehen oben, unten, links, rechts, vorn und hinten im
+Uhrzeigersinn, mit Umschalt dagegen. M, E und S drehen die Mitte. Eine Zahl
+davor wählt eine Ebene weiter innen. W dreht alle Ebenen bis dorthin zugleich.
+
+Alles zurück: Der Würfel dreht jeden Zug und das Mischen zurück. Das Spiel
+zählt dann nicht für die Bestzeiten. Esc hält an.
+
+Jede Größe behält ihren Stand, auch wenn Sie das Programm beenden.

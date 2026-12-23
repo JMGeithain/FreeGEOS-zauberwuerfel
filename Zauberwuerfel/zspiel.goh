@@ -1,0 +1,866 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  DATEI:     zspiel.goh  -  Ablauf: drehen, mischen, vorfuehren, Maus,
+ *                            Tastatur, Spielstaende, Bestzeiten
+ *
+ *  EINE DREHUNG laeuft so ab: StartTurn merkt sich Schicht und Zielwinkel,
+ *  jeder Tick dreht sAng ein Stueck weiter (Advance), am Ziel fuehrt
+ *  FinishTurn den Zug im Wuerfel (zkern.goh) wirklich aus. Beim Ziehen mit
+ *  der Maus setzt DragTo den Winkel selbst; nach dem Loslassen laeuft er
+ *  zur naechsten Vierteldrehung.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("GameCode")
+
+/* Warum wird gedreht? Danach richtet sich, was mit dem Verlauf geschieht */
+#define WHY_USER    0
+#define WHY_UNDO    1
+#define WHY_REDO    2
+#define WHY_DEMO    3
+
+static word    sWhy;
+static sword   sTarget;                 /* Zielwinkel in Grad */
+static word    sDemoPops;               /* Zuege, die dieser Schritt aufhebt */
+
+/* Ziehen mit der Maus */
+#define DR_NONE     0
+#define DR_PICK     1                   /* auf einem Stein, Richtung noch offen */
+#define DR_TURN     2                   /* eine Ebene folgt der Maus */
+#define DR_VIEW     3                   /* die Ansicht folgt der Maus */
+static word    sDrag = DR_NONE;
+static word    sPickF, sPickI, sPickJ;  /* gefasster Aufkleber */
+static sword   sDownX, sDownY;          /* hier wurde gedrueckt */
+static sword   sDirX, sDirY;            /* Richtung fuer +90 Grad, in Punkten */
+static sword   sYaw0, sPitch0;          /* Blick beim Druecken */
+
+/* Zeile in der Leiste rechts */
+static void
+Note(optr text)
+{
+    sNote = text;
+    sFields |= 1 << FLD_NOTE;
+}
+
+static void
+Enable(optr o, Boolean on)
+{
+    if (on) @send o::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else @send o::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* Knoepfe und Menuepunkte grau, wenn sie gerade nichts bewirken. Nur
+ * Aenderungen werden gemeldet. */
+static void
+UpdateButtons(void)
+{
+    static byte old = 0xff;
+    byte        now = 0, diff;
+
+    if (!sMix) {
+        if (sHistN > sScrLen) now |= 1;
+        if (sHistN < sHistTop) now |= 2;
+        if (sDemo || (sHistN && !sHistLost && !CubeSolved())) now |= 4;
+    }
+    diff = now ^ old;
+    old = now;
+    if (diff & 1) {
+        Enable(@ZUndoTrigger, now & 1);
+        Enable(@ZBUndo, now & 1);
+    }
+    if (diff & 2) {
+        Enable(@ZRedoTrigger, now & 2);
+        Enable(@ZBRedo, now & 2);
+    }
+    if (diff & 4) {
+        Enable(@ZDemoTrigger, now & 4);
+        Enable(@ZBDemo, now & 4);
+    }
+}
+
+/***********************************************************************
+ *              Drehen
+ ***********************************************************************/
+
+static void
+Won(void)
+{
+    dword   sec = sPlayTicks / 60;
+    Boolean rec = FALSE;
+
+    sScrambled = sClockOn = FALSE;
+    sSpin = 360;                        /* Ehrenrunde */
+    if (!sHelped) {
+        if (!sBest[sN].moves || sec < sBest[sN].sec) {
+            sBest[sN].sec = sec;
+            rec = TRUE;
+        }
+        if (!sBest[sN].moves || sMoves < sBest[sN].moves) {
+            sBest[sN].moves = sMoves;
+            rec = TRUE;
+        }
+    }
+    if (rec) WriteSettings();
+    Note(rec ? @StrRekord : @StrGeloest);
+    Snd(SND_SOLVED);
+}
+
+/* Die laufende Drehung zu Ende bringen: Zug ausfuehren, Verlauf fuehren */
+static void
+FinishTurn(void)
+{
+    word q, m;
+
+    if (!sTurnOn) return;
+    sTurnOn = FALSE;
+    sDirty = sBackDirty = TRUE;
+    q = (word) (sTarget / 90) & 3;      /* -90 Grad ergibt 3 */
+    if (!q) return;                     /* zurueckgeschnappt */
+    m = MOVE(sTurnK, sTurnLo, sTurnHi, q);
+    CubeTurn(m);
+    sFields |= 1 << FLD_MOVES;
+    switch (sWhy) {
+    case WHY_USER:
+        HistPush(m);
+        sMoves++;
+        if (sScrambled && !sHelped && !sClockOn) {
+            sClockOn = TRUE;            /* erster Zug: die Zeit laeuft */
+            Note(@StrHinweis);
+        }
+        break;
+    case WHY_UNDO:
+        sHistN--;
+        if (sMoves) sMoves--;
+        break;
+    case WHY_REDO:
+        sHistN++;
+        sMoves++;
+        break;
+    case WHY_DEMO:
+        sHistN -= sDemoPops;
+        sHistTop = sHistN;
+        if (sScrLen > sHistN) sScrLen = sHistN;
+        break;
+    }
+    if (sWhy != WHY_DEMO && sScrambled && CubeSolved()) Won();
+    else Snd(SND_TURN);
+    UpdateButtons();
+}
+
+/* Drehung beginnen: Zug m, auf dem kuerzesten Weg */
+static void
+StartTurn(word m, word why)
+{
+    FinishTurn();
+    sTurnK = MV_AXIS(m);
+    sTurnLo = MV_LO(m);
+    sTurnHi = MV_HI(m);
+    sAng = 0;
+    sTarget = MV_Q(m) == 3 ? -90 : MV_Q(m) * 90;
+    sWhy = why;
+    sSpin = 0;
+    sTurnOn = sDirty = TRUE;
+}
+
+/* Vorfuehrung und Ehrenrunde beenden; vor jeder Eingabe des Spielers */
+static void
+StopShow(void)
+{
+    if (sDemo) {
+        sDemo = FALSE;
+        FinishTurn();
+        Note(@StrHinweis);
+        UpdateButtons();
+    }
+    if (sSpin) {
+        sSpin = 0;
+        sBackDirty = TRUE;
+    }
+}
+
+static void
+Undo(void)
+{
+    StopShow();
+    FinishTurn();
+    if (sHistN > sScrLen) StartTurn(MoveInverse(sHist[sHistN - 1]), WHY_UNDO);
+}
+
+static void
+Redo(void)
+{
+    StopShow();
+    FinishTurn();
+    if (sHistN < sHistTop) StartTurn(sHist[sHistN], WHY_REDO);
+}
+
+/* Schichten zu einer Ebene, gezaehlt von der Seite side aus (depth ab 0).
+ * "Mehrere Ebenen zugleich" nimmt alle davor mit, nie aber alle. */
+static void
+SlabFrom(word side, word depth, word *lo, word *hi)
+{
+    word first = depth;
+
+    if ((sOpts & OPT_WIDE) && depth < sN - 1) first = 0;
+    if (side) {
+        *lo = sN - 1 - depth;
+        *hi = sN - 1 - first;
+    } else {
+        *lo = first;
+        *hi = depth;
+    }
+}
+
+/***********************************************************************
+ *              TurnFace
+ ***********************************************************************
+ * ZWECK:       Drehung ueber die Tastatur.
+ * PARAMETER:   name  0 oben, 1 unten, 2 links, 3 rechts, 4 vorn, 5 hinten
+ *              ccw   TRUE = gegen den Uhrzeigersinn, von aussen gesehen
+ *              mid   TRUE = die Mitte zwischen name und Gegenseite; bei
+ *                    gerader Anzahl die beiden mittleren Ebenen
+ ***********************************************************************/
+static void
+TurnFace(word name, Boolean ccw, Boolean mid)
+{
+    word f = FaceByName(name), lo, hi;
+
+    if (mid) {
+        if (sN == 2) return;            /* hat keine Mitte */
+        lo = (sN - 1) / 2;
+        hi = sN / 2;
+    } else SlabFrom(f & 1, sLayer - 1, &lo, &hi);
+    /* im Uhrzeigersinn heisst negativ um die Richtung, in die f zeigt */
+    StartTurn(MOVE(f >> 1, lo, hi, ((f & 1) != 0) == (ccw != 0) ? 1 : 3), WHY_USER);
+}
+
+/***********************************************************************
+ *              Mischen, zuruecksetzen, vorfuehren
+ ***********************************************************************/
+
+static void
+ResetGame(void)
+{
+    sDemo = FALSE;
+    sTurnOn = FALSE;
+    sSpin = 0;
+    sDrag = DR_NONE;
+    CubeReset();
+    sMoves = 0;
+    sPlayTicks = 0;
+    sScrambled = sHelped = sClockOn = FALSE;
+    sMix = 0;
+    sFields = FLD_ALL;
+    sDirty = sBackDirty = TRUE;
+    Note(@StrHinweis);
+    UpdateButtons();
+}
+
+/* Mischen beginnt geloest; Advance macht dann viele Zuege je Bild */
+static void
+StartMix(void)
+{
+    ResetGame();
+    sSeed ^= TimerGetCount();
+    sMix = ScrambleLen();
+    Note(@StrMische);
+    UpdateButtons();
+}
+
+/***********************************************************************
+ *              AskMix
+ ***********************************************************************
+ * ZWECK:       Mischen oder zuruecksetzen; ist ein Spiel angefangen,
+ *              fragt vorher der Dialog ZAskDialog nach.
+ * PARAMETER:   what   ASK_MIX oder ASK_RESET
+ ***********************************************************************/
+static void
+DoAsk(void)
+{
+    if (sAsk == ASK_MIX) StartMix();
+    else ResetGame();
+}
+static void
+AskMix(word what)
+{
+    if (sMix) return;
+    sAsk = what;
+    if (sScrambled && sMoves && !sHelped) {
+        @call ZAskDialog::MSG_GEN_INTERACTION_INITIATE();
+    } else DoAsk();
+}
+
+/* Vorfuehrung an oder aus: alle Zuege zurueck bis zum geloesten Wuerfel */
+static void
+ToggleDemo(void)
+{
+    if (sDemo) {
+        StopShow();
+        return;
+    }
+    StopShow();
+    FinishTurn();
+    if (sMix || !sHistN || sHistLost || CubeSolved()) return;
+    sDemo = sHelped = TRUE;
+    sClockOn = FALSE;
+    Note(@StrVor);
+    UpdateButtons();
+}
+
+/* Naechster Schritt der Vorfuehrung. Aufeinanderfolgende Zuege derselben
+ * Schicht werden zu einem zusammengefasst. */
+static void
+DemoStep(void)
+{
+    word m, q;
+
+    while (sHistN) {
+        m = sHist[sHistN - 1];
+        q = 0;
+        sDemoPops = 0;
+        while (sDemoPops < sHistN &&
+               MV_SLAB(sHist[sHistN - 1 - sDemoPops]) == MV_SLAB(m)) {
+            q += MV_Q(sHist[sHistN - 1 - sDemoPops]);
+            sDemoPops++;
+        }
+        q &= 3;
+        if (q) {
+            StartTurn(MoveInverse((m & ~3) | q), WHY_DEMO);
+            return;
+        }
+        sHistN -= sDemoPops;            /* hebt sich auf */
+    }
+    sHistTop = sScrLen = 0;
+    sDemo = sScrambled = sHelped = FALSE;
+    sMoves = 0;
+    sPlayTicks = 0;
+    sFields = FLD_ALL;
+    Note(@StrFertig);
+    UpdateButtons();
+}
+
+/***********************************************************************
+ *              Advance
+ ***********************************************************************
+ * ZWECK:       Alles, was sich von selbst bewegt, um t Ticks (1/60 s)
+ *              weiterrechnen.
+ * AUFGERUFEN:  MSG_ZN_TICK
+ ***********************************************************************/
+static void
+Advance(word t)
+{
+    static const word degPerTick[4] = { 3, 6, 15, 180 };
+    sword d;
+    word  i;
+    dword sec;
+
+    if (sClockOn) {
+        sec = sPlayTicks / 60;
+        sPlayTicks += t;
+        if (sPlayTicks / 60 != sec) sFields |= 1 << FLD_TIME;
+    }
+    if (sMix) {
+        i = ScrambleLen() / 24 + 1;
+        while (i && sMix) {
+            ScrambleStep();
+            i--;
+            sMix--;
+        }
+        if (!sMix) {
+            while (CubeSolved()) ScrambleStep();
+            sScrLen = sHistN;
+            sScrambled = TRUE;
+            Note(@StrLos);
+            UpdateButtons();
+        }
+        sDirty = sBackDirty = TRUE;
+        return;
+    }
+    if (sDemo && !sTurnOn) DemoStep();
+    if (sTurnOn && sDrag != DR_TURN) {
+        if (t > 8) t = 8;               /* auch langsame Rechner zeigen etwas */
+        d = degPerTick[sSpeed] * t;
+        if (sAng < sTarget) {
+            sAng += d;
+            if (sAng > sTarget) sAng = sTarget;
+        } else {
+            sAng -= d;
+            if (sAng < sTarget) sAng = sTarget;
+        }
+        sDirty = TRUE;
+        if (sAng == sTarget) FinishTurn();
+    }
+    if (sSpin) {
+        d = 4 * (t > 8 ? 8 : t);
+        if (d > sSpin) d = sSpin;
+        sSpin -= d;
+        sYaw = (sYaw + d) % 360;
+        SetupView(pic[PIC_MAIN].side, FALSE);
+        sDirty = sBackDirty = TRUE;
+    }
+}
+
+/* Bewegt sich etwas? Dann wird der naechste Tick gleich bestellt. */
+static Boolean
+Moving(void)
+{
+    return sMix || sDemo || sSpin || (sTurnOn && sDrag != DR_TURN);
+}
+
+/***********************************************************************
+ *              Ansicht
+ ***********************************************************************/
+
+/* Blick setzen; gekippt wird hoechstens bis genau von oben oder unten */
+static void
+SetView(sword yaw, sword pitch)
+{
+    if (pitch > 90) pitch = 90;
+    if (pitch < -90) pitch = -90;
+    yaw %= 360;
+    if (yaw == sYaw && pitch == sPitch) return;
+    sYaw = yaw;
+    sPitch = pitch;
+    SetupView(pic[PIC_MAIN].side, FALSE);
+    sDirty = sBackDirty = TRUE;
+}
+
+/* Ebene fuer die Tastatur waehlen, 1 bis sN */
+static void
+SetLayer(word n)
+{
+    if (n < 1 || n > sN) return;
+    sLayer = n;
+    sFields |= 1 << FLD_LAYER;
+}
+
+/***********************************************************************
+ *              Maus
+ ***********************************************************************/
+
+/* grober Betrag eines Vektors: laengere Seite + halbe kuerzere */
+static word
+VecLen(sword x, sword y)
+{
+    if (x < 0) x = -x;
+    if (y < 0) y = -y;
+    return x > y ? x + y / 2 : y + x / 2;
+}
+
+/***********************************************************************
+ *              MouseDown
+ ***********************************************************************
+ * ZWECK:       Maustaste gedrueckt: Stein fassen oder Ansicht drehen.
+ * PARAMETER:   x, y   Punkt in der Flaeche
+ *              turn   FALSE = rechte Taste, dreht immer die Ansicht
+ * RUECKGABE:   TRUE = die Maus wird jetzt verfolgt
+ ***********************************************************************/
+static Boolean
+MouseDown(sword x, sword y, Boolean turn)
+{
+    const Pic *b = &pic[PIC_BACK];
+
+    if (sMix || y >= sH - STRIP_H) return FALSE;
+    StopShow();
+    FinishTurn();
+    /* Klick auf das kleine Bild: von dort ansehen */
+    if (b->side && x >= b->l && x < b->l + b->side &&
+        y >= b->t && y < b->t + b->side) {
+        SetView(sYaw + 180, -sPitch);
+        return FALSE;
+    }
+    sDownX = x;
+    sDownY = y;
+    sYaw0 = sYaw;
+    sPitch0 = sPitch;
+    sDrag = DR_VIEW;
+    if (turn && PickSticker(x - pic[PIC_MAIN].l, y - pic[PIC_MAIN].t,
+                            &sPickF, &sPickI, &sPickJ)) sDrag = DR_PICK;
+    return TRUE;
+}
+
+/***********************************************************************
+ *              ChooseTurn
+ ***********************************************************************
+ * ZWECK:       Aus der Zugrichtung die Ebene bestimmen, die gedreht wird.
+ * PARAMETER:   dx, dy   Weg der Maus seit dem Druecken
+ * VORGEHEN:    Ein Aufkleber kann in zwei Richtungen laufen: laengs der
+ *              Achse u oder v seiner Flaeche. Beide werden auf den Schirm
+ *              projiziert; die, zu der die Bewegung besser passt, gewinnt.
+ *              Wer laengs u laeuft, dreht um v und umgekehrt.
+ ***********************************************************************/
+static void
+ChooseTurn(sword dx, sword dy)
+{
+    Point  a, b;
+    sword  ux, uy, vx, vy;
+    sdword du, dv;
+    word   lu, lv, k, lay, side = sPickF & 1;
+    sword  mi = EdgePos(sPickI) + ONE / sN;     /* Mitte des Aufklebers */
+    sword  mj = EdgePos(sPickJ) + ONE / sN;
+
+    FacePoint(sPickF, -ONE, mj, &a);
+    FacePoint(sPickF, ONE, mj, &b);
+    ux = b.P_x - a.P_x;
+    uy = b.P_y - a.P_y;
+    FacePoint(sPickF, mi, -ONE, &a);
+    FacePoint(sPickF, mi, ONE, &b);
+    vx = b.P_x - a.P_x;
+    vy = b.P_y - a.P_y;
+
+    du = (sdword) dx * ux + (sdword) dy * uy;
+    dv = (sdword) dx * vx + (sdword) dy * vy;
+    if (du < 0) du = -du;
+    if (dv < 0) dv = -dv;
+    lu = VecLen(ux, uy) + 1;
+    lv = VecLen(vx, vy) + 1;
+
+    /* sDir: in diese Richtung waechst der Winkel */
+    if (du / lu >= dv / lv) {
+        k = AX2(sPickF >> 1);
+        lay = sPickJ;
+        sDirX = side ? ux : -ux;
+        sDirY = side ? uy : -uy;
+    } else {
+        k = AX1(sPickF >> 1);
+        lay = sPickI;
+        sDirX = side ? -vx : vx;
+        sDirY = side ? -vy : vy;
+    }
+    /* mehrere Ebenen: von der naeheren Aussenseite her */
+    if (lay < sN / 2) SlabFrom(0, lay, &sTurnLo, &sTurnHi);
+    else SlabFrom(1, sN - 1 - lay, &sTurnLo, &sTurnHi);
+    sTurnK = k;
+    sWhy = WHY_USER;
+    sAng = sTarget = 0;
+    sTurnOn = TRUE;
+    sDrag = DR_TURN;
+}
+
+/* Maus bewegt, waehrend die Taste gedrueckt ist */
+static void
+DragTo(sword x, sword y)
+{
+    sword  dx = x - sDownX, dy = y - sDownY;
+    sdword len, w;
+
+    if (sDrag == DR_VIEW) {
+        SetView(sYaw0 + dx / 2, sPitch0 + dy / 2);
+        return;
+    }
+    if (sDrag == DR_PICK) {
+        if (VecLen(dx, dy) < DRAG_START) return;
+        ChooseTurn(dx, dy);
+    }
+    if (sDrag == DR_TURN) {
+        /* eine Kantenlaenge Weg = 90 Grad */
+        len = (sdword) sDirX * sDirX + (sdword) sDirY * sDirY;
+        w = (sdword) dx * sDirX + (sdword) dy * sDirY;
+        w = len ? w * 90 / len : 0;
+        if (w > 180) w = 180;
+        if (w < -180) w = -180;
+        if ((sword) w != sAng) {
+            sAng = (sword) w;
+            sDirty = TRUE;
+        }
+    }
+}
+
+/* Taste losgelassen: zur naechsten Vierteldrehung laufen lassen. Schon ein
+ * Viertel des Wegs genuegt, sonst schnappt die Ebene zurueck. */
+static void
+MouseUp(void)
+{
+    sword a = sAng < 0 ? -sAng : sAng;
+
+    if (sDrag == DR_TURN) {
+        a = (a + (a < 90 ? 67 : 45)) / 90 * 90;
+        sTarget = sAng < 0 ? -a : a;
+        sDirty = TRUE;
+    }
+    if (sDrag == DR_VIEW) sBackDirty = TRUE;
+    sDrag = DR_NONE;
+}
+
+/***********************************************************************
+ *              Spielstand: je Groesse eine Datei in PRIVDATA
+ ***********************************************************************/
+
+#define STAND_ID    0x5a57              /* "ZW" */
+
+/* Kopf der Datei; danach folgen Aufkleber und Verlauf */
+typedef struct {
+    word    id, n;
+    word    histN, histTop, scrLen, histLost;
+    word    scrambled, helped, moves;
+    dword   ticks;
+} Stand;
+
+/* Dateiname "Zauberwuerfel 12" */
+static void
+StandName(char *d)
+{
+    strcpy(d, "Zauberwuerfel ");
+    d += strlen(d);
+    if (sN >= 10) *d++ = '1';
+    *d++ = (char) ('0' + sN % 10);
+    *d = 0;
+}
+
+static void
+SaveGame(void)
+{
+    char       name[FILE_LONGNAME_BUFFER_SIZE];
+    Stand      s;
+    FileHandle f;
+    word       size = 6 * sN * sN;
+    Boolean    bad;
+
+    if (sMix) return;                   /* halb gemischt ist kein Stand */
+    s.id = STAND_ID;
+    s.n = sN;
+    s.histN = sHistN;
+    s.histTop = sHistTop;
+    s.scrLen = sScrLen;
+    s.histLost = sHistLost;
+    s.scrambled = sScrambled;
+    s.helped = sHelped;
+    s.moves = sMoves;
+    s.ticks = sPlayTicks;
+    StandName(name);
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    f = FileCreate(name, FILE_CREATE_TRUNCATE | FILE_ACCESS_RW | FILE_DENY_RW, 0);
+    if (f) {
+        bad = FileWrite(f, &s, sizeof(s), FALSE) != sizeof(s) ||
+              FileWrite(f, cube, size, FALSE) != size ||
+              FileWrite(f, sHist, sHistTop * sizeof(word), FALSE) !=
+                  sHistTop * sizeof(word);
+        FileClose(f, FALSE);
+        if (bad) FileDelete(name);      /* Platte voll: lieber keiner */
+    }
+    FilePopDir();
+}
+
+/* Nur glaubhafte Daten uebernehmen: je Farbe N x N Aufkleber, alle Zuege
+ * im erlaubten Bereich */
+static Boolean
+StandValid(const Stand *s)
+{
+    word count[6], i, m;
+
+    for (i = 0; i < 6; i++) count[i] = 0;
+    for (i = 0; i < 6 * sN * sN; i++) {
+        if (cube[i] > 5) return FALSE;
+        count[cube[i]]++;
+    }
+    for (i = 0; i < 6; i++) if (count[i] != sN * sN) return FALSE;
+    for (i = 0; i < s->histTop; i++) {
+        m = sHist[i];
+        if (MV_AXIS(m) > 2 || MV_HI(m) >= sN || MV_LO(m) > MV_HI(m) ||
+            !MV_Q(m)) return FALSE;
+    }
+    return s->histN <= s->histTop && s->scrLen <= s->histN;
+}
+
+/* Stand der Groesse sN laden; gibt es keinen, ist der Wuerfel geloest */
+static void
+LoadGame(void)
+{
+    char       name[FILE_LONGNAME_BUFFER_SIZE];
+    Stand      s;
+    FileHandle f;
+    word       size = 6 * sN * sN;
+    Boolean    ok = FALSE;
+
+    ResetGame();
+    if (sLayer > sN) sLayer = 1;
+    StandName(name);
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    f = FileOpen(name, FILE_ACCESS_R | FILE_DENY_W);
+    if (f) {
+        ok = FileRead(f, &s, sizeof(s), FALSE) == sizeof(s) &&
+             s.id == STAND_ID && s.n == sN && s.histTop <= MAX_HIST &&
+             FileRead(f, cube, size, FALSE) == size &&
+             (!s.histTop || FileRead(f, sHist, s.histTop * sizeof(word), FALSE) ==
+                            s.histTop * sizeof(word)) &&
+             StandValid(&s);
+        FileClose(f, FALSE);
+    }
+    FilePopDir();
+    if (!ok) {
+        CubeReset();
+        return;
+    }
+    sHistN = s.histN;
+    sHistTop = s.histTop;
+    sScrLen = s.scrLen;
+    sHistLost = s.histLost != 0;
+    sScrambled = s.scrambled != 0;
+    sHelped = s.helped != 0;
+    sMoves = s.moves;
+    sPlayTicks = s.ticks;               /* die Uhr laeuft ab dem naechsten Zug */
+    if (sScrambled) Note(@StrWeiter);
+    UpdateButtons();
+}
+
+/***********************************************************************
+ *              SetSize
+ ***********************************************************************
+ * ZWECK:       Andere Groesse: Stand sichern, den der neuen laden, Menue
+ *              und Feld "Ebenen" nachziehen.
+ ***********************************************************************/
+static void
+SetSize(word n)
+{
+    if (n >= MIN_N && n <= MAX_N && n != sN) {
+        StopShow();
+        FinishTurn();
+        SaveGame();
+        sN = n;
+        LoadGame();
+    }
+    @call ZSizeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sN, FALSE);
+    @call ZSizeValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(sN, FALSE);
+}
+
+/***********************************************************************
+ *              Einstellungen und Bestzeiten in GEOS.INI
+ ***********************************************************************/
+
+static void
+ReadSettings(void)
+{
+    word w;
+
+    /* die Lesefunktionen geben FALSE zurueck, wenn der Eintrag da ist */
+    if (!InitFileReadInteger(INI_CAT, "Groesse", &w) &&
+        w >= MIN_N && w <= MAX_N) sN = w;
+    if (!InitFileReadInteger(INI_CAT, "Optionen", &w)) sOpts = w;
+    if (!InitFileReadInteger(INI_CAT, "Tempo", &w) && w < NUM_SPEEDS) sSpeed = w;
+    if (InitFileReadDataBuffer(INI_CAT, "Bestzeiten", sBest, sizeof(sBest), &w) ||
+        w != sizeof(sBest)) memset(sBest, 0, sizeof(sBest));
+}
+
+static void
+WriteSettings(void)
+{
+    InitFileWriteInteger(INI_CAT, "Groesse", sN);
+    InitFileWriteInteger(INI_CAT, "Optionen", sOpts);
+    InitFileWriteInteger(INI_CAT, "Tempo", sSpeed);
+    InitFileWriteData(INI_CAT, "Bestzeiten", sBest, sizeof(sBest));
+    InitFileCommit();
+}
+
+/* Dialog "Bestzeiten" fuellen, je Groesse eine Zeile */
+static void
+FillBest(void)
+{
+    word n;
+
+    for (n = MIN_N; n <= MAX_N; n++) {
+        TNew();
+        TSize(n);
+        TStr(":   ");
+        if (sBest[n].moves) {
+            TTime(sBest[n].sec);
+            TStr("   ");
+            TNum(sBest[n].moves, 1);
+            TStr(STR(@StrZuegeBest));
+        } else TStr("-");
+        if (n < MAX_N) TStr("\r");
+        if (n == MIN_N) @call ZBestText::MSG_VIS_TEXT_REPLACE_ALL_PTR(tBuf, 0);
+        else @call ZBestText::MSG_VIS_TEXT_APPEND_PTR(tBuf, 0);
+    }
+}
+
+/***********************************************************************
+ *              HandleKey
+ ***********************************************************************
+ * ZWECK:       Taste auswerten.
+ * AUFGERUFEN:  MSG_ZN_KEY
+ * PARAMETER:   ch     Zeichen, im oberen Byte die Zeichenklasse
+ *              shift  Umschalttaste gedrueckt
+ *              first  FALSE = automatische Wiederholung; die gilt nur fuer
+ *                     die Pfeiltasten
+ * RUECKGABE:   TRUE, wenn die Taste verbraucht ist
+ ***********************************************************************/
+static Boolean
+HandleKey(word ch, Boolean shift, Boolean first)
+{
+    /* Buchstaben wie international ueblich: U D L R F B sind oben, unten,
+     * links, rechts, vorn, hinten; E M S die Mitte dazwischen */
+    static const char names[] = "udlrfbems";
+    static const byte face[]  = { 0, 1, 2, 3, 4, 5, 1, 2, 4 };
+    static Boolean one;                 /* eben wurde "1" getippt */
+    Boolean        was = one;
+    byte           c = (byte) ch;
+    word           i;
+
+    one = FALSE;
+    if ((ch >> 8) == CS_CONTROL) {
+        switch (c) {
+        case VC_LEFT:   StopShow(); SetView(sYaw - KEY_STEP, sPitch); return TRUE;
+        case VC_RIGHT:  StopShow(); SetView(sYaw + KEY_STEP, sPitch); return TRUE;
+        case VC_UP:     StopShow(); SetView(sYaw, sPitch - KEY_STEP); return TRUE;
+        case VC_DOWN:   StopShow(); SetView(sYaw, sPitch + KEY_STEP); return TRUE;
+        case VC_PREVIOUS: SetLayer(sLayer - 1); return TRUE;    /* Bild auf */
+        case VC_NEXT:   SetLayer(sLayer + 1); return TRUE;      /* Bild ab */
+        case VC_HOME:   StopShow(); SetView(YAW0, PITCH0); return TRUE;
+        case VC_ESCAPE: StopShow(); return TRUE;
+        case VC_NUMPAD_PLUS:            /* Ziffernblock: eigene Tasten */
+        case VC_NUMPAD_MINUS:
+            if (first && !sMix) SetSize(c == VC_NUMPAD_PLUS ? sN + 1 : sN - 1);
+            return TRUE;
+        case VC_BACKSPACE:
+            if (first && !sMix) Undo();
+            return TRUE;
+        case VC_F1:
+            HelpSendHelpNotification(HT_NORMAL_HELP, "TOC", HELP_FILE);
+            return TRUE;
+        case VC_F2:
+            if (first) AskMix(ASK_MIX);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (c >= '0' && c <= '9') {
+        i = c - '0';
+        if (was && 10 + i <= sN) SetLayer(10 + i);      /* 1, dann 2: zwoelf */
+        else SetLayer(i ? i : 10);
+        one = (c == '1');
+        return TRUE;
+    }
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (c == 'v') {
+        StopShow();
+        SetView(YAW0, PITCH0);
+        return TRUE;
+    }
+    if (c == 'w') {
+        if (first) {
+            sOpts ^= OPT_WIDE;
+            sFields |= 1 << FLD_LAYER;
+            @call ZOptList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(sOpts, 0);
+        }
+        return TRUE;
+    }
+    if (c == '+' || c == '-') {
+        if (first && !sMix) SetSize(c == '+' ? sN + 1 : sN - 1);
+        return TRUE;
+    }
+    for (i = 0; names[i]; i++) {
+        if (c == names[i]) {
+            if (first && !sMix && sDrag == DR_NONE) {
+                StopShow();
+                TurnFace(face[i], shift, i >= 6);
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+#pragma code_seg()

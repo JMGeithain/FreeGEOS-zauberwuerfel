@@ -1,0 +1,736 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  DATEI:     zbild.goh  -  Wuerfel und Anzeigeleiste zeichnen
+ *
+ *  WIE EIN BILD ENTSTEHT
+ *    1. DrawSlab rechnet alle sichtbaren Flaechen aus und legt sie als
+ *       Vielecke in eine Liste, die hinteren zuerst (AddShape).
+ *    2. ShowPic malt die Liste streifenweise in eine Bitmap im Speicher
+ *       (FillShape, DrawLine) und bringt jeden fertigen Streifen mit
+ *       GrDrawBitmap auf den Bildschirm. Darum flackert nichts.
+ *  Der 12er hat ueber 400 sichtbare Aufkleber. GrFillPolygon brauchte dafuer
+ *  im Versuch mehrmals so lange wie dieser eigene Fueller, der nur
+ *  konvexe Vielecke kann.
+ *
+ *  Verdeckte Flaechen: Ein Quader zeigt immer nur die Seiten, die zu uns
+ *  schauen (FaceVisible). Dreht sich gerade eine Schicht, besteht der
+ *  Wuerfel aus bis zu drei Quadern, die von hinten nach vorn gemalt werden.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("DrawCode")
+
+/* Bildseite geteilt durch Ebenen: ab BIG_STICKER sind die Aufkleber gross
+ * genug fuer einen eigenen Rand, unter LINE_STICKER zu klein fuer Linien */
+#define BIG_STICKER  56
+#define LINE_STICKER 16
+
+#define MAX_BAND     128                /* hoechstens so viele Zeilen je Streifen */
+
+/* Farbe: Index fuer 16 Farben, dazu der genaue Farbton */
+typedef struct {
+    byte idx, r, g, b;
+} ZColor;
+
+/* Nur im Bild: Orange, bei 16 Farben gemischt aus zweien (siehe Pack4) */
+#define C_ORANGE    16
+
+/* Farben der Aufkleber: [hell, im Schatten][Flaeche]. Die RGB-Werte liegen
+ * auf der 256-Farben-Palette von GEOS, damit nichts gerastert wird. */
+static const ZColor stickCol[2][6] = {
+    { { C_ORANGE,     255, 153,  51 },          /* links: orange */
+      { C_RED,        204,   0,   0 },          /* rechts: rot */
+      { C_YELLOW,     255, 255,   0 },          /* unten: gelb */
+      { C_WHITE,      255, 255, 255 },          /* oben: weiss */
+      { C_BLUE,         0,  51, 204 },          /* hinten: blau */
+      { C_GREEN,        0, 153,  51 } },        /* vorn: gruen */
+    { { C_ORANGE,     204, 102,   0 },
+      { C_RED,        153,   0,   0 },
+      { C_YELLOW,     204, 204,   0 },
+      { C_WHITE,      204, 204, 204 },
+      { C_BLUE,         0,  51, 153 },
+      { C_GREEN,        0, 102,  51 } }
+};
+static const ZColor cBody  = { C_BLACK,         0,   0,   0 };
+static const ZColor cInner = { C_DARK_GRAY,    51,  51,  51 };  /* Schnitt */
+static const ZColor cBack  = { C_LIGHT_CYAN,  204, 255, 255 };  /* Hintergrund */
+static const ZColor cBar   = { C_LIGHT_GRAY,  204, 204, 204 };
+static const ZColor cBarD  = { C_DARK_GRAY,   102, 102, 102 };
+static const ZColor cWhite = { C_WHITE,       255, 255, 255 };
+static const ZColor cText  = { C_BLACK,         0,   0,   0 };
+static const ZColor cNote  = { C_BLUE,          0,   0, 153 };
+
+static const ZColor cMini  = { C_WHITE,       255, 255, 255 };
+
+static void
+Area(const ZColor *c)
+{
+    if (sRgb) GrSetAreaColor(curGs, CF_RGB, c->r, c->g, c->b);
+    else GrSetAreaColor(curGs, CF_INDEX, c->idx, 0, 0);
+}
+
+/***********************************************************************
+ *              Liste der Vielecke
+ ***********************************************************************/
+
+/* Ein Vieleck: n Ecken folgen gleich dahinter; n = 2 ist eine Linie */
+typedef struct {
+    byte  col;                          /* Farbe in der Bitmap */
+    byte  n;
+    sword top, bot;                     /* oberste und unterste Zeile */
+    /* Point p[n]; */
+} Shape;
+
+#define LIST_BYTES  18000               /* reicht auch fuer den 12er */
+#define BAND_BYTES  20000               /* Punkte in einem Streifen */
+
+static MemHandle sListH, sBandH;        /* beide Bloecke, NullHandle = keine */
+static byte     *sList;                 /* Liste, waehrend sie gesperrt ist */
+static word      sListLen;              /* belegte Bytes */
+static sword     sSide;                 /* Seite des Bildes in Arbeit */
+
+/* Farbe, wie sie in der Bitmap steht: bei 256 Farben die Nummer in der
+ * GEOS-Palette, sonst 0 bis 15 oder C_ORANGE */
+static byte
+Pixel(const ZColor *c)
+{
+    Color nr;
+
+    if (!sRgb) return c->idx;
+    GrMapColorRGB(NullHandle, c->r, c->g, c->b, &nr);
+    return (byte) nr;
+}
+
+/* Vieleck oder Linie anhaengen */
+static void
+AddShape(byte col, const Point *p, word n)
+{
+    Shape *s = (Shape *) (sList + sListLen);
+    word   i, size = sizeof(Shape) + n * sizeof(Point);
+
+    if (sListLen + size > LIST_BYTES) return;
+    s->col = col;
+    s->n = (byte) n;
+    s->top = s->bot = p[0].P_y;
+    for (i = 1; i < n; i++) {
+        if (p[i].P_y < s->top) s->top = p[i].P_y;
+        if (p[i].P_y > s->bot) s->bot = p[i].P_y;
+    }
+    memcpy(s + 1, p, n * sizeof(Point));
+    sListLen += size;
+}
+
+/* Beide Bloecke anlegen, falls noetig. FALSE = kein Speicher */
+static Boolean
+BufInit(void)
+{
+    if (!sListH) sListH = MemAlloc(LIST_BYTES, HF_SWAPABLE, HAF_STANDARD);
+    if (!sBandH) sBandH = MemAlloc(sizeof(Bitmap) + BAND_BYTES, HF_SWAPABLE, HAF_STANDARD);
+    return sListH && sBandH;
+}
+
+static void
+BufFree(void)
+{
+    if (sListH) MemFree(sListH);
+    if (sBandH) MemFree(sBandH);
+    sListH = sBandH = NullHandle;
+}
+
+/***********************************************************************
+ *              Streifen malen
+ ***********************************************************************/
+
+/* Zeile fuellen: n Bytes ab d mit dem Wert c (REP STOSB) */
+extern void FillBytes(byte *d, byte c, word n);
+#pragma aux FillBytes = \
+    "cld" \
+    "rep stosb" \
+    parm [es di] [al] [cx] modify exact [di cx];
+
+/***********************************************************************
+ *              FillShape
+ ***********************************************************************
+ * ZWECK:       Ein konvexes Vieleck in den Streifen malen.
+ * PARAMETER:   bits     Punkte des Streifens, sSide Bytes je Zeile
+ *              t, b     erste und letzte Zeile des Streifens im Bild
+ *              s        das Vieleck
+ * VORGEHEN:    Jede Kante wird Zeile fuer Zeile abgelaufen (x als 16.16-
+ *              Zahl) und schiebt dort den linken oder rechten Rand hinaus.
+ *              Danach werden die Zeilen gefuellt, Raender eingeschlossen.
+ ***********************************************************************/
+static void
+FillShape(byte *bits, sword t, sword b, const Shape *s)
+{
+    static sword lft[MAX_BAND], rgt[MAX_BAND];
+    const Point *p = (const Point *) (s + 1), *q, *u;
+    sword  y0 = s->top > t ? s->top : t;
+    sword  y1 = s->bot < b ? s->bot : b;
+    sword  y, ye, x, dy;
+    sdword fx, step;
+    word   i, n = s->n;
+
+    for (y = y0; y <= y1; y++) {
+        lft[y - t] = 0x7fff;
+        rgt[y - t] = -1;
+    }
+    for (i = 0; i < n; i++) {
+        q = &p[i];
+        u = &p[i + 1 < n ? i + 1 : 0];
+        if (q->P_y > u->P_y) {          /* immer von oben nach unten */
+            const Point *h = q;
+            q = u;
+            u = h;
+        }
+        if (u->P_y < y0 || q->P_y > y1) continue;
+        dy = u->P_y - q->P_y;
+        if (!dy) {                      /* waagerecht: beide Enden */
+            y = q->P_y - t;
+            if (q->P_x < lft[y]) lft[y] = q->P_x;
+            if (q->P_x > rgt[y]) rgt[y] = q->P_x;
+            if (u->P_x < lft[y]) lft[y] = u->P_x;
+            if (u->P_x > rgt[y]) rgt[y] = u->P_x;
+            continue;
+        }
+        step = ((sdword) (u->P_x - q->P_x) << 16) / dy;
+        fx = ((sdword) q->P_x << 16) + 0x8000L;
+        y = q->P_y;
+        if (y < y0) {
+            fx += step * (y0 - y);
+            y = y0;
+        }
+        ye = (u->P_y < y1 ? u->P_y : y1) - t;
+        for (y -= t; y <= ye; y++) {
+            x = (sword) (fx >> 16);
+            if (x < lft[y]) lft[y] = x;
+            if (x > rgt[y]) rgt[y] = x;
+            fx += step;
+        }
+    }
+    bits += (y0 - t) * sSide;
+    for (y = y0 - t; y <= y1 - t; y++) {
+        x = lft[y] < 0 ? 0 : lft[y];
+        ye = rgt[y] >= sSide ? sSide - 1 : rgt[y];
+        if (ye >= x) FillBytes(bits + x, s->col, ye - x + 1);
+        bits += sSide;
+    }
+}
+
+/* Linie, ein Punkt breit; Parameter wie FillShape */
+static void
+DrawLine(byte *bits, sword t, sword b, const Shape *s)
+{
+    const Point *p = (const Point *) (s + 1);
+    sword  dx = p[1].P_x - p[0].P_x, dy = p[1].P_y - p[0].P_y;
+    sword  ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    sword  n = ax > ay ? ax : ay, x, y;
+    sdword fx, fy, sx, sy;
+
+    if (!n) return;
+    sx = ((sdword) dx << 16) / n;
+    sy = ((sdword) dy << 16) / n;
+    fx = ((sdword) p[0].P_x << 16) + 0x8000L;
+    fy = ((sdword) p[0].P_y << 16) + 0x8000L;
+    for (; n >= 0; n--) {
+        x = (sword) (fx >> 16);
+        y = (sword) (fy >> 16);
+        if (y >= t && y <= b && x >= 0 && x < sSide) {
+            bits[(word) (y - t) * sSide + x] = s->col;
+        }
+        fx += sx;
+        fy += sy;
+    }
+}
+
+/* 16 Farben: je zwei Punkte in ein Byte packen, am selben Platz. Orange
+ * entsteht als Schachbrett aus Gelb und Hellrot. */
+static void
+Pack4(byte *bits, word rows)
+{
+    byte *d = bits, a, b;
+    word  x, y;
+
+    for (y = 0; y < rows; y++) {
+        for (x = 0; x < sSide; x += 2) {
+            a = *bits++;
+            b = *bits++;
+            if (a == C_ORANGE) a = (y & 1) ? C_YELLOW : C_LIGHT_RED;
+            if (b == C_ORANGE) b = (y & 1) ? C_LIGHT_RED : C_YELLOW;
+            *d++ = (a << 4) | b;
+        }
+    }
+}
+
+/***********************************************************************
+ *              Wuerfel
+ ***********************************************************************/
+
+/* Farben als Bitmap-Werte, siehe InitPixels */
+static byte      sStick[2][6];
+static byte      sBody, sInner, sGround[2];
+
+/* Einmal beim Start, wenn die Farbtiefe bekannt ist */
+static void
+InitPixels(void)
+{
+    word i;
+
+    for (i = 0; i < 6; i++) {
+        sStick[0][i] = Pixel(&stickCol[0][i]);
+        sStick[1][i] = Pixel(&stickCol[1][i]);
+    }
+    sBody = Pixel(&cBody);
+    sInner = Pixel(&cInner);
+    sGround[PIC_MAIN] = Pixel(&cBack);
+    sGround[PIC_BACK] = Pixel(&cMini);
+}
+
+/***********************************************************************
+ *              DrawSlab
+ ***********************************************************************
+ * ZWECK:       Eine Schicht des Wuerfels in die Liste legen: die Ebenen lo
+ *              bis hi der Achse k, um ang Grad gedreht.
+ * VORGEHEN:    Je sichtbarer Seite erst die schwarze Flaeche, darauf die
+ *              Aufkleber. Eine Ecke ist (Mitte der Seite) + x * (Achse u)
+ *              + y * (Achse v). Die Produkte stehen fuer alle Kanten in
+ *              Tabellen, damit je Ecke nur noch addiert und projiziert
+ *              wird; beim 12er sind das ueber 1700 Ecken je Bild.
+ ***********************************************************************/
+static void
+DrawSlab(word k, word lo, word hi, sword ang)
+{
+    /* Kanten der Aufkleber: [Ebene][Anfang, Ende][x, y, z] */
+    static sword eu[MAX_N][2][3], ev[MAX_N][2][3];
+    static sword m[3][3];
+    Point  q[8];
+    sword  c[3], x0, x1, y0, y1, gap, cut, pos;
+    word   f, a, u, v, side, i, j, r, e, i0, i1, j0, j1, n, lit;
+    sword  *pu, *pv;
+
+    SlabAxes(k, ang, m);
+    /* Grosse Aufkleber bekommen einen schwarzen Rand und schraege Ecken.
+     * Bei kleinen waere der Rand mal null, mal ein Punkt breit; sie liegen
+     * dicht an dicht, und zuletzt kommen Linien darueber. */
+    cut = sSide / (sword) sN >= BIG_STICKER;
+    gap = cut ? 2 * ONE / sN / 16 : 0;
+
+    for (f = 0; f < 6; f++) {
+        a = f >> 1;
+        u = AX1(a);
+        v = AX2(a);
+        side = f & 1;
+
+        /* Mitte der Seite und Bereich der Ebenen */
+        pos = side ? ONE : -ONE;
+        if (a == k) pos = EdgePos(side ? hi + 1 : lo);
+        for (r = 0; r < 3; r++) c[r] = MULT(m[a][r], pos);
+        i0 = j0 = 0;
+        i1 = j1 = sN - 1;
+        if (u == k) { i0 = lo; i1 = hi; }
+        if (v == k) { j0 = lo; j1 = hi; }
+
+        /* die ganze Seite */
+        x0 = EdgePos(i0);
+        x1 = EdgePos(i1 + 1);
+        y0 = EdgePos(j0);
+        y1 = EdgePos(j1 + 1);
+        for (i = 0; i < 4; i++) {
+            sword x = (i == 1 || i == 2) ? x1 : x0;
+            sword y = (i >= 2) ? y1 : y0;
+            Project(c[0] + MULT(m[u][0], x) + MULT(m[v][0], y),
+                    c[1] + MULT(m[u][1], x) + MULT(m[v][1], y),
+                    c[2] + MULT(m[u][2], x) + MULT(m[v][2], y), &q[i]);
+        }
+        if (!FaceVisible(q, side)) continue;
+
+        /* Schnittflaeche im Inneren: ohne Aufkleber */
+        if (a == k && (side ? hi != sN - 1 : lo != 0)) {
+            AddShape(sInner, q, 4);
+            continue;
+        }
+        AddShape(sBody, q, 4);
+
+        /* Licht von links oben vorn */
+        x0 = MULT(m[a][0], -5700) + MULT(m[a][1], 8200) + MULT(m[a][2], 13100);
+        if (!side) x0 = -x0;
+        lit = (sRgb && x0 < 4500) ? 1 : 0;
+
+        for (i = i0; i <= i1; i++) {
+            x0 = EdgePos(i) + gap;
+            x1 = EdgePos(i + 1) - gap;
+            for (r = 0; r < 3; r++) {
+                eu[i][0][r] = c[r] + MULT(m[u][r], x0);
+                eu[i][1][r] = c[r] + MULT(m[u][r], x1);
+            }
+        }
+        for (j = j0; j <= j1; j++) {
+            y0 = EdgePos(j) + gap;
+            y1 = EdgePos(j + 1) - gap;
+            for (r = 0; r < 3; r++) {
+                ev[j][0][r] = MULT(m[v][r], y0);
+                ev[j][1][r] = MULT(m[v][r], y1);
+            }
+        }
+
+        for (i = i0; i <= i1; i++) {
+            for (j = j0; j <= j1; j++) {
+                for (e = 0; e < 4; e++) {
+                    pu = eu[i][e == 1 || e == 2];
+                    pv = ev[j][e >= 2];
+                    Project(pu[0] + pv[0], pu[1] + pv[1], pu[2] + pv[2], &q[e]);
+                }
+                n = 4;
+                if (cut) {
+                    /* aus jeder Ecke zwei Punkte, 1/8 der Kante entfernt */
+                    Point o[4];
+                    memcpy(o, q, sizeof(o));
+                    for (e = 0; e < 4; e++) {
+                        const Point *p = &o[(e + 3) & 3], *s = &o[(e + 1) & 3];
+                        q[2 * e].P_x = o[e].P_x + (p->P_x - o[e].P_x) / 8;
+                        q[2 * e].P_y = o[e].P_y + (p->P_y - o[e].P_y) / 8;
+                        q[2 * e + 1].P_x = o[e].P_x + (s->P_x - o[e].P_x) / 8;
+                        q[2 * e + 1].P_y = o[e].P_y + (s->P_y - o[e].P_y) / 8;
+                    }
+                    n = 8;
+                }
+                AddShape(sStick[lit][cube[(f * sN + i) * sN + j]], q, n);
+            }
+        }
+        if (cut || sSide / (sword) sN < LINE_STICKER) continue;
+
+        /* Gitterlinien: alle Kanten beider Richtungen, je Ende ein Punkt */
+        for (i = i0; i <= i1 + 1; i++) {
+            pu = (i > i1) ? eu[i1][1] : eu[i][0];
+            for (e = 0; e < 2; e++) {
+                pv = e ? ev[j1][1] : ev[j0][0];
+                Project(pu[0] + pv[0], pu[1] + pv[1], pu[2] + pv[2], &q[e]);
+            }
+            AddShape(sBody, q, 2);
+        }
+        for (j = j0; j <= j1 + 1; j++) {
+            pv = (j > j1) ? ev[j1][1] : ev[j][0];
+            for (e = 0; e < 2; e++) {
+                pu = e ? eu[i1][1] : eu[i0][0];
+                Project(pu[0] + pv[0], pu[1] + pv[1], pu[2] + pv[2], &q[e]);
+            }
+            AddShape(sBody, q, 2);
+        }
+    }
+}
+
+/* Den ganzen Wuerfel in die Liste legen, von hinten nach vorn */
+static void
+ListCube(void)
+{
+    sword eye;
+    word  k = sTurnK, last = sN - 1;
+
+    sListLen = 0;
+    if (!sTurnOn) {
+        DrawSlab(0, 0, last, 0);
+        return;
+    }
+    /* Drei Schichten: vor, in und hinter der Drehung. Auf welcher Seite
+     * einer Schnittebene das Auge liegt, bestimmt die Reihenfolge. */
+    eye = (sword) ((sdword) vm[k][2] * (EYE / ONE) / (TRIG / ONE));
+    if (eye > EdgePos(sTurnHi + 1)) {
+        if (sTurnLo) DrawSlab(k, 0, sTurnLo - 1, 0);
+        DrawSlab(k, sTurnLo, sTurnHi, sAng);
+        if (sTurnHi < last) DrawSlab(k, sTurnHi + 1, last, 0);
+    } else if (eye < EdgePos(sTurnLo)) {
+        if (sTurnHi < last) DrawSlab(k, sTurnHi + 1, last, 0);
+        DrawSlab(k, sTurnLo, sTurnHi, sAng);
+        if (sTurnLo) DrawSlab(k, 0, sTurnLo - 1, 0);
+    } else {
+        if (sTurnLo) DrawSlab(k, 0, sTurnLo - 1, 0);
+        if (sTurnHi < last) DrawSlab(k, sTurnHi + 1, last, 0);
+        DrawSlab(k, sTurnLo, sTurnHi, sAng);
+    }
+}
+
+/***********************************************************************
+ *              ShowPic
+ ***********************************************************************
+ * ZWECK:       Ein Bild des Wuerfels malen und auf den Bildschirm bringen.
+ * PARAMETER:   n      PIC_MAIN oder PIC_BACK
+ * HINWEIS:     curGs ist das Fenster. Danach gilt wieder der Blick des
+ *              grossen Bildes, den auch die Maus braucht.
+ ***********************************************************************/
+static void
+ShowPic(word n)
+{
+    const Pic   *p = &pic[n];
+    const Shape *s;
+    Bitmap      *bm;
+    byte        *bits;
+    sword        y, rows, max;
+    word         i;
+
+    if (!p->side || !BufInit()) return;
+    sSide = p->side;
+    SetupView(sSide, n == PIC_BACK);
+    sList = (byte *) MemLock(sListH);
+    ListCube();
+
+    bm = (Bitmap *) MemLock(sBandH);
+    bits = (byte *) (bm + 1);
+    max = BAND_BYTES / sSide;
+    if (max > MAX_BAND) max = MAX_BAND;
+    bm->B_width = sSide;
+    bm->B_compact = BMC_UNCOMPACTED;
+    bm->B_type = sRgb ? BMF_8BIT : BMF_4BIT;
+
+    for (y = 0; y < sSide; y += rows) {
+        rows = sSide - y < max ? sSide - y : max;
+        FillBytes(bits, sGround[n], rows * sSide);
+        for (i = 0; i < sListLen; i += sizeof(Shape) + s->n * sizeof(Point)) {
+            s = (const Shape *) (sList + i);
+            if (s->top > y + rows - 1 || s->bot < y) continue;
+            if (s->n == 2) DrawLine(bits, y, y + rows - 1, s);
+            else FillShape(bits, y, y + rows - 1, s);
+        }
+        if (!sRgb) Pack4(bits, rows);
+        bm->B_height = rows;
+        GrDrawBitmap(curGs, p->l, p->t + y, bm, 0);
+    }
+    MemUnlock(sBandH);
+    MemUnlock(sListH);
+    if (n != PIC_MAIN) SetupView(pic[PIC_MAIN].side, FALSE);
+}
+
+/***********************************************************************
+ *              Text
+ ***********************************************************************/
+
+static char  tBuf[100];                 /* hier werden Texte zusammengesetzt */
+static word  tLen;
+
+static void
+TNew(void)
+{
+    tLen = 0;
+    tBuf[0] = 0;
+}
+
+/* Text anhaengen */
+static void
+TStr(const char *s)
+{
+    while (*s && tLen < sizeof(tBuf) - 1) tBuf[tLen++] = *s++;
+    tBuf[tLen] = 0;
+}
+
+/* Zahl anhaengen, mit mindestens min Ziffern */
+static void
+TNum(word v, word min)
+{
+    char d[6];
+    word n = 5;
+
+    d[5] = 0;
+    do {
+        d[--n] = (char) ('0' + v % 10);
+        v /= 10;
+    } while (v || 5 - n < min);
+    TStr(d + n);
+}
+
+/* "3 x 3 x 3" */
+static void
+TSize(word n)
+{
+    TNum(n, 1);
+    TStr(" x ");
+    TNum(n, 1);
+    TStr(" x ");
+    TNum(n, 1);
+}
+
+/* Sekunden als "12:05" oder "1:02:33" */
+static void
+TTime(dword sec)
+{
+    word s = (word) (sec % 60), m = (word) (sec / 60 % 60);
+    word h = (word) (sec / 3600);
+
+    if (h) {
+        TNum(h, 1);
+        TStr(":");
+    }
+    TNum(m, h ? 2 : 1);
+    TStr(":");
+    TNum(s, 2);
+}
+
+/***********************************************************************
+ *              Anzeigeleiste
+ ***********************************************************************/
+
+/* Rechte Kanten der Felder; das letzte reicht bis zum Rand */
+static const sword fieldX[NUM_FIELDS + 1] = { 4, 86, 166, 254, 342, 0 };
+
+/***********************************************************************
+ *              PaintField
+ ***********************************************************************
+ * ZWECK:       Ein eingelassenes Feld der Leiste mit seinem Text malen.
+ * PARAMETER:   n   FLD_...
+ ***********************************************************************/
+static void
+PaintField(word n)
+{
+    sword l = fieldX[n] + 2, r = fieldX[n + 1] - 2;
+    sword t = sH - STRIP_H + 4, b = sH - 4;
+
+    if (n == FLD_NOTE) r = sW - 4;
+    Area(&cBarD);
+    GrFillRect(curGs, l, t, r, b);
+    Area(&cWhite);
+    GrFillRect(curGs, l + 1, t + 1, r, b);
+    Area(&cBar);
+    GrFillRect(curGs, l + 1, t + 1, r - 1, b - 1);
+
+    TNew();
+    switch (n) {
+    case FLD_SIZE:
+        TSize(sN);
+        break;
+    case FLD_MOVES:
+        TStr(STR(@StrZuege));
+        TNum(sMoves, 1);
+        break;
+    case FLD_TIME:
+        TStr(STR(@StrZeit));
+        TTime(sPlayTicks / 60);
+        break;
+    case FLD_LAYER:
+        if ((sOpts & OPT_WIDE) && sLayer > 1 && sLayer < sN) {
+            TStr(STR(@StrEbenen));
+            TNum(sLayer, 1);
+        } else {
+            TStr(STR(@StrEbene));
+            TNum(sLayer, 1);
+        }
+        break;
+    case FLD_NOTE:
+        TStr(STR(sNote));
+        break;
+    }
+    GrSetFont(curGs, FID_DTC_URW_SANS, MakeWWFixed(12));
+    GrSetTextStyle(curGs, n == FLD_SIZE ? TS_BOLD : 0, n == FLD_SIZE ? 0 : TS_BOLD);
+    if (n == FLD_NOTE) GrSetTextColor(curGs, CF_INDEX, cNote.idx, 0, 0);
+    else GrSetTextColor(curGs, CF_INDEX, cText.idx, 0, 0);
+    GrSaveState(curGs);
+    GrSetClipRect(curGs, PCT_INTERSECTION, l + 1, t + 1, r - 1, b - 1);
+    GrDrawText(curGs, l + 5, t + 2, tBuf, tLen);
+    GrRestoreState(curGs);
+}
+
+/***********************************************************************
+ *              Fenster
+ ***********************************************************************/
+
+/* Alles malen; curGs = Fenster, Nullpunkt links oben in der Flaeche */
+static void
+PaintAll(void)
+{
+    const Pic *p = &pic[PIC_MAIN];
+    word  i;
+    sword base = sH - STRIP_H;
+
+    GrSetAreaColorMap(curGs, CMT_CLOSEST);
+    Area(&cBack);                       /* rund um das Quadrat */
+    GrFillRect(curGs, 0, 0, sW, p->t);
+    GrFillRect(curGs, 0, p->t + p->side, sW, base);
+    GrFillRect(curGs, 0, p->t, p->l, p->t + p->side);
+    GrFillRect(curGs, p->l + p->side, p->t, sW, p->t + p->side);
+    ShowPic(PIC_MAIN);
+
+    /* kleines Bild von hinten, mit Rahmen und Unterschrift */
+    p = &pic[PIC_BACK];
+    if (p->side) {
+        Area(&cBarD);
+        GrFillRect(curGs, p->l - 1, p->t - 1, p->l + p->side + 1, p->t + p->side + 1);
+        ShowPic(PIC_BACK);
+        TNew();
+        TStr(STR(@StrHinten));
+        GrSetFont(curGs, FID_DTC_URW_SANS, MakeWWFixed(12));
+        GrSetTextStyle(curGs, 0, TS_BOLD);
+        GrSetTextColor(curGs, CF_INDEX, cText.idx, 0, 0);
+        GrDrawText(curGs, p->l + (p->side - (sword) GrTextWidth(curGs, tBuf, tLen)) / 2,
+                   p->t + p->side + 4, tBuf, tLen);
+    }
+
+    Area(&cBar);
+    GrFillRect(curGs, 0, base, sW, sH);
+    Area(&cBarD);
+    GrFillRect(curGs, 0, base, sW, base + 1);
+    for (i = 0; i < NUM_FIELDS; i++) PaintField(i);
+}
+
+/***********************************************************************
+ *              DrawChanges
+ ***********************************************************************
+ * ZWECK:       Was sich geaendert hat, auf den Bildschirm bringen.
+ * AUFGERUFEN:  MSG_ZN_TICK
+ * PARAMETER:   back  TRUE = auch das kleine Bild erneuern. Waehrend einer
+ *                    Bewegung bleibt es stehen, das spart die halbe Zeit.
+ * VERAENDERT:  sDirty und sFields (danach leer)
+ ***********************************************************************/
+static void
+DrawChanges(Boolean back)
+{
+    word i;
+
+    if (!sOpen || (!sDirty && !sFields && !back)) return;
+    curGs = @call ZPanel::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!curGs) return;
+    GrApplyTranslation(curGs, MakeWWFixed(orgX), MakeWWFixed(orgY));
+    GrSetAreaColorMap(curGs, CMT_CLOSEST);
+    if (sDirty) ShowPic(PIC_MAIN);
+    if (back) ShowPic(PIC_BACK);
+    for (i = 0; i < NUM_FIELDS; i++) {
+        if (sFields & (1 << i)) PaintField(i);
+    }
+    sDirty = FALSE;
+    sFields = 0;
+    GrDestroyState(curGs);
+    curGs = NullHandle;
+}
+
+/***********************************************************************
+ *              Layout
+ ***********************************************************************
+ * ZWECK:       Beide Bilder in die Flaeche ueber der Leiste einpassen: das
+ *              grosse moeglichst in die Mitte, das kleine rechts oben.
+ *              Reicht die Breite nicht, faellt das kleine weg.
+ * HINWEIS:     Seiten und linke Kanten sind Vielfache von 8: So liegen auch
+ *              4-Bit-Bilder auf ganzen Bytes.
+ ***********************************************************************/
+static void
+Layout(void)
+{
+    Pic  *p = &pic[PIC_MAIN], *q = &pic[PIC_BACK];
+    sword h = sH - STRIP_H, s = sW < h ? sW : h, room;
+
+    if (s > MAX_SIDE) s = MAX_SIDE;
+    if (s < 64) s = 64;
+    s &= ~7;
+    p->side = s;
+    p->l = (sW - s) / 2;
+    p->t = (h - s) / 2;
+    q->side = 0;
+    room = sW - s - BACK_SIDE - 12;     /* so weit links muss es dann stehen */
+    if ((sOpts & OPT_BACK) && room >= 0) {
+        q->side = BACK_SIDE;
+        q->l = (sW - BACK_SIDE - 10) & ~7;
+        q->t = 10;
+        if (p->l > room) p->l = room;
+    }
+    if (p->l < 0) p->l = 0;
+    if (p->t < 0) p->t = 0;
+    p->l &= ~7;
+    SetupView(s, FALSE);
+}
+
+#pragma code_seg()

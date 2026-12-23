@@ -1,0 +1,182 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  DATEI:     zkern.goh  -  der Wuerfel selbst: Steine, Zuege, Verlauf
+ *
+ *  Reine Rechnung ohne GEOS-Aufrufe; laesst sich darum auch auf dem PC
+ *  pruefen (tools/pruefe_kern.c).
+ *
+ *  ACHSEN       0 = x nach rechts, 1 = y nach oben, 2 = z nach vorn
+ *  FLAECHEN     Achse * 2 + Seite; Seite 1 liegt in Richtung der Achse:
+ *               0 links, 1 rechts, 2 unten, 3 oben, 4 hinten, 5 vorn
+ *  EBENEN       je Achse 0 bis sN - 1, gezaehlt von der Seite 0 aus
+ *  AUFKLEBER    cube[f * sN * sN + i * sN + j]: Flaeche f mit Achse a,
+ *               i = Ebene auf der Achse a+1, j = Ebene auf der Achse a+2
+ *               (modulo 3). Der Wert ist die Farbe, 0 bis 5, naemlich die
+ *               Nummer der Flaeche, auf die der Aufkleber gehoert.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("CoreCode")
+
+/* Achse nach k, reihum */
+#define AX1(k)      ((k) == 2 ? 0 : (k) + 1)
+#define AX2(k)      ((k) == 0 ? 2 : (k) - 1)
+
+/* Ein Zug passt in ein word: Achse, erste und letzte Ebene (0 bis 11) und
+ * Vierteldrehungen q = 1 bis 3, positiv um die Achse (Rechte-Hand-Regel) */
+#define MOVE(k, lo, hi, q)  (((k) << 10) | ((lo) << 6) | ((hi) << 2) | (q))
+#define MV_AXIS(m)  ((m) >> 10)
+#define MV_LO(m)    (((m) >> 6) & 15)
+#define MV_HI(m)    (((m) >> 2) & 15)
+#define MV_Q(m)     ((m) & 3)
+#define MV_SLAB(m)  ((m) >> 2)          /* Achse und Ebenen ohne Drehung */
+
+static byte    cube[6 * MAX_N * MAX_N];
+static byte    cubeTmp[6 * MAX_N * MAX_N];
+static word    sN = 3;                  /* Ebenen je Achse, MIN_N bis MAX_N */
+
+/* Verlauf: erst die sScrLen Zuege vom Mischen, dann die des Spielers.
+ * sHistN Zuege sind ausgefuehrt; bis sHistTop reicht "Zug vor". */
+static word    sHist[MAX_HIST];
+static word    sHistN, sHistTop, sScrLen;
+static Boolean sHistLost;               /* der Anfang wurde vergessen */
+
+static dword   sSeed = 24126;           /* Zufall */
+
+/* Zufallszahl 0 bis n - 1 */
+static word
+Rnd(word n)
+{
+    sSeed = sSeed * 1664525UL + 1013904223UL;
+    return (word) (sSeed >> 16) % n;
+}
+
+/* Geloester Wuerfel, leerer Verlauf */
+static void
+CubeReset(void)
+{
+    word  f, n = sN * sN;
+    byte *p = cube;
+
+    for (f = 0; f < 6; f++) {
+        memset(p, f, n);
+        p += n;
+    }
+    sHistN = sHistTop = sScrLen = 0;
+    sHistLost = FALSE;
+}
+
+/* Jede Flaeche einfarbig? */
+static Boolean
+CubeSolved(void)
+{
+    word        f, i, n = sN * sN;
+    const byte *p = cube;
+
+    for (f = 0; f < 6; f++) {
+        for (i = 1; i < n; i++) if (p[i] != p[0]) return FALSE;
+        p += n;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *              CubeTurn
+ ***********************************************************************
+ * ZWECK:       Einen Zug ausfuehren (ohne Verlauf).
+ * PARAMETER:   m   Zug, siehe MOVE
+ * VORGEHEN:    Jeder Aufkleber hat drei Koordinaten: auf zwei Achsen die
+ *              Ebene 0..N-1, auf der Achse seiner Flaeche -1 oder N, also
+ *              knapp ausserhalb. Eine Vierteldrehung um k ist dann fuer
+ *              alle dasselbe: neues v = altes u, neues u = N-1 - altes v.
+ ***********************************************************************/
+static void
+CubeTurn(word m)
+{
+    sword p[3], t, n = sN;
+    word  k = MV_AXIS(m), u = AX1(k), v = AX2(k);
+    sword lo = MV_LO(m), hi = MV_HI(m);
+    word  f, a, b, c, d, r;
+    sword i, j;
+    const byte *src = cubeTmp;
+
+    if (lo == 0) lo = -1;               /* aeussere Ebene: Flaeche dreht mit */
+    if (hi == n - 1) hi = n;
+    memcpy(cubeTmp, cube, 6 * sN * sN);
+    for (f = 0; f < 6; f++) {
+        a = f >> 1;
+        b = AX1(a);
+        c = AX2(a);
+        for (i = 0; i < n; i++) {
+            for (j = 0; j < n; j++, src++) {
+                p[a] = (f & 1) ? n : -1;
+                p[b] = i;
+                p[c] = j;
+                if (p[k] < lo || p[k] > hi) continue;
+                for (r = MV_Q(m); r; r--) {
+                    t = p[u];
+                    p[u] = n - 1 - p[v];
+                    p[v] = t;
+                }
+                /* neue Flaeche: die Achse, auf der p ausserhalb liegt */
+                for (d = 0; p[d] >= 0 && p[d] < n; d++) ;
+                cube[((d << 1) + (p[d] > 0)) * sN * sN +
+                     p[AX1(d)] * sN + p[AX2(d)]] = *src;
+            }
+        }
+    }
+}
+
+/* Umgekehrter Zug */
+static word
+MoveInverse(word m)
+{
+    return (m & ~3) | (4 - MV_Q(m));
+}
+
+/***********************************************************************
+ *              HistPush
+ ***********************************************************************
+ * ZWECK:       Zug an den Verlauf haengen; "Zug vor" ist danach leer.
+ *              Ist er voll, wird das aelteste Drittel vergessen. Dann
+ *              gibt es keine Loesung mehr zum Vorfuehren.
+ ***********************************************************************/
+static void
+HistPush(word m)
+{
+    const word cut = MAX_HIST / 3;
+
+    if (sHistN == MAX_HIST) {
+        memmove(sHist, sHist + cut, (MAX_HIST - cut) * sizeof(word));
+        sHistN -= cut;
+        sScrLen = sScrLen > cut ? sScrLen - cut : 0;
+        sHistLost = TRUE;
+    }
+    sHist[sHistN++] = m;
+    sHistTop = sHistN;
+}
+
+/* Zuege beim Mischen: genug, dass jede Ebene mehrmals drankommt */
+static word
+ScrambleLen(void)
+{
+    return sN == 2 ? 14 : 20 * sN - 30;
+}
+
+/* Einen zufaelligen Zug ausfuehren und merken, nie zweimal hintereinander
+ * dieselbe Ebene */
+static void
+ScrambleStep(void)
+{
+    word m, lay;
+
+    do {
+        lay = Rnd(sN);
+        m = MOVE(Rnd(3), lay, lay, 1 + Rnd(3));
+    } while (sHistN && MV_SLAB(m) == MV_SLAB(sHist[sHistN - 1]));
+    CubeTurn(m);
+    HistPush(m);
+}
+
+#pragma code_seg()

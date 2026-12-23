@@ -1,0 +1,4 @@
+*.TXT -text
+*.goc -text
+*.goh -text
+*.GEO binary

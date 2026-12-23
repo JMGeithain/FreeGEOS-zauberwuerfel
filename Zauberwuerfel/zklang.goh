@@ -1,0 +1,73 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  DATEI:     zklang.goh  -  Klaenge ueber die Sound-Bibliothek
+ *
+ *  Der Wuerfel (UI-Thread) ruft Snd(SND_...) auf; das schickt eine
+ *  Nachricht an den Prozess, der die Klaenge angemeldet hat und spielt.
+ *
+ ***********************************************************************/
+
+/* Eine Notenfolge besteht aus Befehlen: Instrument waehlen, Ton an,
+ * DeltaTick(n) = n Takte warten, Ton aus. NOTE fasst einen Ton zusammen. */
+#define INSTR(i)    ChangeEnvelope(0, i, IT_STANDARD_TABLE)
+#define NOTE(f, n)  VoiceOn(0, f, DYNAMIC_F), DeltaTick(n), VoiceOff(0)
+#define SONG_END    General(GE_END_OF_SONG)
+
+static const word sndTurn[] = {             /* Ebene rastet ein */
+    INSTR(IP_WOODBLOCK), NOTE(MIDDLE_G, 2), SONG_END
+};
+static const word sndSolved[] = {           /* geloest */
+    INSTR(IP_TINKLE_BELL), NOTE(MIDDLE_G, 6), NOTE(MIDDLE_B, 6),
+    NOTE(HIGH_D, 6), NOTE(HIGH_G, 10), NOTE(HIGH_D, 6), NOTE(HIGH_G, 20),
+    SONG_END
+};
+
+/* Reihenfolge wie SND_... */
+static const word * const sndTab[NUM_SND] = { sndTurn, sndSolved };
+static MemHandle hSnd[NUM_SND];             /* NullHandle = bleibt stumm */
+
+/* Klaenge anmelden (Prozess-Thread, beim Start) */
+static void
+SoundInit(void)
+{
+    word i;
+    for (i = 0; i < NUM_SND; i++) {
+        if (SoundAllocMusic(sndTab[i], 1, &hSnd[i]) != SOUND_ERROR_NO_ERRORS) {
+            hSnd[i] = NullHandle;
+        }
+    }
+}
+
+/* Klaenge anhalten und freigeben (Prozess-Thread, beim Ende) */
+static void
+SoundExit(void)
+{
+    word i;
+    for (i = 0; i < NUM_SND; i++) {
+        if (hSnd[i]) {
+            SoundStopMusic(hSnd[i]);
+            SoundFreeMusic(hSnd[i]);
+            hSnd[i] = NullHandle;
+        }
+    }
+}
+
+/* Klang spielen; ein noch laufender wird abgebrochen (eine Stimme) */
+static void
+PlaySound(word snd)
+{
+    word i;
+    if (!hSnd[snd]) return;
+    for (i = 0; i < NUM_SND; i++) {
+        if (hSnd[i]) SoundStopMusic(hSnd[i]);
+    }
+    SoundPlayMusic(hSnd[snd], SP_GAME, 8, EOSF_UNLOCK);
+}
+
+/* Vom Wuerfel aus: Klang beim Prozess bestellen */
+static void
+Snd(word snd)
+{
+    if (sOpts & OPT_SOUND) @send process::MSG_ZP_SOUND(snd);
+}

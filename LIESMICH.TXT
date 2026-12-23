@@ -1,0 +1,30 @@
+ZAUBERWöRFEL 1.0 FöR FREEGEOS
+=============================
+
+Der DrehwÅrfel von 2x2x2 bis 12x12x12.
+
+INSTALLATION
+  ZWUERF.GEO in den Ordner WORLD kopieren und "ZauberwÅrfel" îffnen.
+  ZWUERFEC.GEO ist die FehlerprÅf-Version fÅr ein EC-System.
+
+MAUS
+  Am Stein ziehen     Ebene drehen
+  Daneben ziehen      Ansicht drehen (rechte Taste: immer)
+
+TASTEN
+  U D L R F B  oben, unten, links, rechts, vorn, hinten drehen
+               mit Umschalt gegen den Uhrzeigersinn
+  M E S        mittlere Ebene
+  1 bis 12     Ebene fÅr diese Tasten, von au·en gezÑhlt
+  W            mehrere Ebenen zugleich
+  + -          grî·erer, kleinerer WÅrfel
+  Pfeile, V    Ansicht drehen, normale Ansicht
+  F2           mischen
+  Strg+Z / Y   Zug zurÅck / vor
+  F1           Hilfe
+
+HILFE
+  Hilfedatei "ZauberwÅrfel Hilfe" (USERDATA\HELP), Kontext TOC.
+  Vorschlag: HILFE\HILFE-VORSCHLAG.TXT
+
+2026 (c) Johannes Mîller, Syhra - Apache-Lizenz 2.0

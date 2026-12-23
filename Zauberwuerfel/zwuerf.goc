@@ -1,0 +1,870 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  DATEI:     zwuerf.goc  -  Hauptdatei: Klassen, Oberflaeche, Nachrichten
+ *
+ *  Der Drehwuerfel mit 2x2x2 bis 12x12x12 Steinen, raeumlich gezeichnet
+ *  und animiert. Gedreht wird mit der Maus oder der Tastatur.
+ *
+ *  SPDX-License-Identifier: Apache-2.0
+ *  2026 (c) Johannes Moeller, Syhra
+ *
+ ***********************************************************************/
+
+/* So liest sich das Programm:
+ *   zwuerf.goc    diese Datei: Klassen, Menues, Dialoge, globaler Zustand,
+ *                 ganz unten die Nachrichten (@method)
+ *   zkern.goh     der Wuerfel: Aufkleber, Zuege, Verlauf, mischen
+ *   zgeo.goh      Geometrie: Blick, Perspektive, Stein unter der Maus
+ *   zbild.goh     Wuerfel und Leiste zeichnen, ohne Flackern
+ *   zspiel.goh    Ablauf: drehen, vorfuehren, Maus, Tastatur, Dateien
+ *   zklang.goh    Klaenge
+ *   zicon.goh, zlogo.goh   Programmsymbol und Logo
+ *
+ * Ablauf: Alles geht ueber das Objekt ZPanel. Menues, Knoepfe, Maus und
+ * Tastatur aendern dort den Zustand und setzen Merker (sDirty, sFields).
+ * Danach bestellt ArmTimer die Nachricht MSG_ZN_TICK; sie rechnet laufende
+ * Bewegungen weiter und zeichnet, was sich geaendert hat. Bewegt sich
+ * nichts und laeuft keine Uhr, steht auch der Zeitgeber.
+ */
+
+@include <stdapp.goh>
+
+@include <Objects/helpCC.goh>
+#include <sound.h>
+#include <string.h>
+#include <input.h>
+#include <initfile.h>
+#include <timer.h>
+#include <file.h>
+
+/***********************************************************************
+ *              Konstanten
+ ***********************************************************************/
+
+#define HELP_FILE   "Zauberw\237rfel Hilfe" /* USERDATA\HELP */
+#define INI_CAT     "Zauberwuerfel"         /* Abschnitt in GEOS.INI */
+
+#define MIN_N       2           /* kleinster und groesster Wuerfel */
+#define MAX_N       12
+#define MAX_HIST    3000        /* so viele Zuege merkt sich der Verlauf */
+
+/* Aufteilung der Anzeige in Bildpunkten */
+#define STRIP_H     24          /* Leiste unten */
+#define BACK_SIDE   128         /* kleines Bild von hinten */
+#define MAX_SIDE    720         /* groesstes Bild */
+#define MIN_VIEW_W  520
+#define MIN_VIEW_H  260
+
+/* Blick beim Start und mit "Normale Ansicht", in Grad */
+#define YAW0        (-35)
+#define PITCH0      28
+#define KEY_STEP    10          /* Pfeiltasten: so weit je Druck */
+#define DRAG_START  6           /* ab diesem Weg steht die Richtung fest */
+
+/* Optionen: Bits von ZOptList und sOpts */
+#define OPT_SOUND   1
+#define OPT_BACK    2           /* Rueckseite zeigen */
+#define OPT_WIDE    4           /* mehrere Ebenen zugleich */
+
+#define NUM_SPEEDS  4           /* langsam, normal, schnell, sofort */
+
+/* Klaenge, Index in sndTab (zklang.goh) */
+#define SND_TURN    0
+#define SND_SOLVED  1
+#define NUM_SND     2
+
+/* Felder der Leiste; sFields hat je Feld ein Bit */
+#define FLD_SIZE    0
+#define FLD_MOVES   1
+#define FLD_TIME    2
+#define FLD_LAYER   3
+#define FLD_NOTE    4
+#define NUM_FIELDS  5
+#define FLD_ALL     31
+
+/* Rueckfrage ZAskDialog: was danach geschehen soll (sAsk) */
+#define ASK_MIX     0
+#define ASK_RESET   1
+
+/***********************************************************************
+ *              Klassen
+ ***********************************************************************/
+
+/* Prozess: Start, Ende und die Klaenge */
+@class ZProcessClass, GenProcessClass;
+    @message void MSG_ZP_SOUND(word snd);   /* Klang SND_... spielen */
+@endc;
+
+/* Inhalt der Ansicht: meldet Groessenaenderungen, faengt Tasten ab */
+@class ZContentClass, VisContentClass;
+@endc;
+
+/* Die Zeichenflaeche und zugleich die Steuerzentrale: Alle Menuepunkte
+ * und Knoepfe schicken ihre Nachricht hierher. */
+@class ZPanelClass, VisClass;
+    @message void MSG_ZN_TICK();            /* vom Zeitgeber */
+    @message Boolean MSG_ZN_KEY(word character, word flags);
+    @message void MSG_ZN_MIX();             /* mischen */
+    @message void MSG_ZN_RESET();           /* geloester Wuerfel */
+    @message void MSG_ZN_ASK_YES();         /* Rueckfrage bejaht */
+    @message void MSG_ZN_UNDO();
+    @message void MSG_ZN_REDO();
+    @message void MSG_ZN_DEMO();            /* zuruecklaufen lassen */
+    @message void MSG_ZN_HOME();            /* normale Ansicht */
+    @message void MSG_ZN_BEST();            /* Bestzeiten zeigen */
+    @message void MSG_ZN_CLEAR_BEST();
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ZN_SET_SIZE;
+    @message (GEN_VALUE_APPLY_MSG) MSG_ZN_SET_SIZE_VALUE;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ZN_SET_SPEED;
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_ZN_SET_OPTIONS;
+@endc;
+
+/* neverSaved: Der Prozess-Zustand wird nicht in eine Datei gesichert */
+@classdecl ZProcessClass, neverSaved;
+@classdecl ZContentClass;
+@classdecl ZPanelClass;
+
+/***********************************************************************
+ *              Programm, Symbol, Texte
+ ***********************************************************************/
+
+@start AppResource;
+
+@object GenApplicationClass ZApp = {
+    GI_visMoniker = list { @ZTextMoniker, @ZLargeIconMoniker,
+                           @ZSmallIconMoniker, @ZTinyIconMoniker,
+                           @ZMiniIconMoniker };
+    GI_comp = @ZPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @ZPrimary;
+    ATTR_GEN_HELP_FILE = HELP_FILE;
+}
+
+@visMoniker ZTextMoniker = "Zauberw\237rfel";
+
+@end AppResource;
+
+@start ICONRESOURCE, data;
+@include "zicon.goh"
+@include "zlogo.goh"
+@end ICONRESOURCE;
+
+/* Alle Texte der Anzeige - im ResEdit uebersetzbar. Umlaute im
+ * GEOS-Zeichensatz als Oktalzahl: \212 = ae, \232 = oe, \237 = ue,
+ * \200 \205 \206 = Ae Oe Ue, \247 = ss. */
+@start StringsUI, data;
+
+@chunk char StrZuege[]    = "Z\237ge ";
+@chunk char StrZeit[]     = "Zeit ";
+@chunk char StrEbene[]    = "Ebene ";
+@chunk char StrEbenen[]   = "Ebenen 1-";
+@chunk char StrHinten[]   = "Von hinten";
+@chunk char StrZuegeBest[] = " Z\237ge";
+/* Mitteilungen in der Leiste */
+@chunk char StrHinweis[]  = "Zieh an einem Stein";
+@chunk char StrMische[]   = "Wird gemischt ...";
+@chunk char StrLos[]      = "Los! Zieh an einem Stein";
+@chunk char StrWeiter[]   = "Weiter geht's!";
+@chunk char StrGeloest[]  = "Geschafft!";
+@chunk char StrRekord[]   = "Geschafft - Rekord!";
+@chunk char StrVor[]      = "L\212uft zur\237ck, Esc: Halt";
+@chunk char StrFertig[]   = "Wieder am Anfang";
+
+@end StringsUI;
+
+/***********************************************************************
+ *              Hauptfenster
+ ***********************************************************************/
+
+@start Interface;
+
+/* GA_KBD_SEARCH_PATH: GEOS sucht Tastenkuerzel (GI_kbdAccelerator) nur in
+ * Zweigen, die so gekennzeichnet sind - vom Fenster bis zum Menuepunkt. */
+@object GenPrimaryClass ZPrimary = {
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GI_comp = @ZFileMenu, @ZCubeMenu, @ZMoveMenu, @ZOptMenu, @ZView,
+              @ZToolbar, @ZAboutDialog, @ZBestDialog, @ZAskDialog;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+    HINT_CENTER_WINDOW;
+    ATTR_GEN_HELP_CONTEXT = "TOC";
+}
+
+/* ---------- Datei (Beenden fuegt die UI selbst an) ---------- */
+
+@object GenInteractionClass ZFileMenu = {
+    GI_comp = @ZInfoTrigger;
+    GII_visibility = GIV_POPUP;
+    ATTR_GEN_INTERACTION_GROUP_TYPE = (GIGT_FILE_MENU);
+}
+@object GenTriggerClass ZInfoTrigger = {
+    GI_visMoniker = 'I', "Info \237ber Zauberw\237rfel";
+    GTI_destination = @ZAboutDialog;
+    GTI_actionMsg = MSG_GEN_INTERACTION_INITIATE;
+    HINT_TRIGGER_BRINGS_UP_WINDOW;
+}
+
+/* Info-Fenster wie bei Rechner, Metronom und Papierflieger */
+@object GenInteractionClass ZAboutDialog = {
+    GI_visMoniker = "Info \237ber Zauberw\237rfel";
+    GI_comp = @ZAboutLine1, @ZAboutLine2, @ZAboutLogoGlyph,
+              @ZAboutLine4, @ZAboutLine5, @ZAboutOK;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_MODAL | GIA_NOT_USER_INITIATABLE;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+    HINT_MINIMUM_SIZE = { SST_PIXELS | 240, 0, 0 };     /* ganzer Titel */
+}
+@object GenGlyphClass ZAboutLine1 = { GI_visMoniker = "Zauberw\237rfel"; }
+@object GenGlyphClass ZAboutLine2 = { GI_visMoniker = "Version 1.0"; }
+@object GenGlyphClass ZAboutLogoGlyph = { GI_visMoniker = list { @ZAboutLogo }; }
+@object GenGlyphClass ZAboutLine4 = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
+@object GenGlyphClass ZAboutLine5 = { GI_visMoniker = "Johannes M\232ller, Syhra"; }
+/* VMO_CANCEL: auch Esc schliesst das Fenster */
+@object GenTriggerClass ZAboutOK = {
+    GI_visMoniker = @VMO_CANCEL, "OK";
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE;
+    HINT_SEEK_REPLY_BAR;
+    HINT_DEFAULT_DEFAULT_ACTION;
+}
+
+/* ---------- Wuerfel ---------- */
+
+@object GenInteractionClass ZCubeMenu = {
+    GI_visMoniker = 'W', "W\237rfel";
+    GI_comp = @ZMixTrigger, @ZSizeMenu, @ZResetTrigger, @ZHomeTrigger,
+              @ZBestTrigger;
+    GII_visibility = GIV_POPUP;
+}
+@object GenTriggerClass ZMixTrigger = {
+    GI_visMoniker = 'M', "Mischen (F2)";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_MIX;
+}
+@object GenInteractionClass ZSizeMenu = {
+    GI_visMoniker = 'E', "Ebenen";
+    GI_comp = @ZSizeList;
+    GII_visibility = GIV_POPUP;
+}
+/* Kennung = Zahl der Ebenen */
+@object GenItemGroupClass ZSizeList = {
+    GI_comp = @ZSize2, @ZSize3, @ZSize4, @ZSize5, @ZSize6, @ZSize7, @ZSize8,
+              @ZSize9, @ZSize10, @ZSize11, @ZSize12;
+    GIGI_selection = 3;
+    GIGI_destination = @ZPanel;
+    GIGI_applyMsg = MSG_ZN_SET_SIZE;
+}
+@object GenItemClass ZSize2  = { GI_visMoniker = '2', "2 x 2 x 2"; GII_identifier = 2; }
+@object GenItemClass ZSize3  = { GI_visMoniker = '3', "3 x 3 x 3"; GII_identifier = 3; }
+@object GenItemClass ZSize4  = { GI_visMoniker = '4', "4 x 4 x 4"; GII_identifier = 4; }
+@object GenItemClass ZSize5  = { GI_visMoniker = '5', "5 x 5 x 5"; GII_identifier = 5; }
+@object GenItemClass ZSize6  = { GI_visMoniker = '6', "6 x 6 x 6"; GII_identifier = 6; }
+@object GenItemClass ZSize7  = { GI_visMoniker = '7', "7 x 7 x 7"; GII_identifier = 7; }
+@object GenItemClass ZSize8  = { GI_visMoniker = '8', "8 x 8 x 8"; GII_identifier = 8; }
+@object GenItemClass ZSize9  = { GI_visMoniker = '9', "9 x 9 x 9"; GII_identifier = 9; }
+@object GenItemClass ZSize10 = { GI_visMoniker = "10 x 10 x 10"; GII_identifier = 10; }
+@object GenItemClass ZSize11 = { GI_visMoniker = "11 x 11 x 11"; GII_identifier = 11; }
+@object GenItemClass ZSize12 = { GI_visMoniker = "12 x 12 x 12"; GII_identifier = 12; }
+
+@object GenTriggerClass ZResetTrigger = {
+    GI_visMoniker = 'G', "Gel\232ster W\237rfel";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_RESET;
+}
+@object GenTriggerClass ZHomeTrigger = {
+    GI_visMoniker = 'N', "Normale Ansicht (V)";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_HOME;
+}
+@object GenTriggerClass ZBestTrigger = {
+    GI_visMoniker = 'B', "Bestzeiten";          /* "..." haengt GEOS an */
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_BEST;
+    HINT_TRIGGER_BRINGS_UP_WINDOW;
+}
+
+/* Bestzeiten; den Text schreibt FillBest */
+@object GenInteractionClass ZBestDialog = {
+    GI_visMoniker = "Bestzeiten";
+    GI_comp = @ZBestText, @ZBestClear, @ZBestOK;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+}
+@object GenTextClass ZBestText = {
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_maxLength = 600;
+    HINT_INITIAL_SIZE = { SST_AVG_CHAR_WIDTHS | 40, SST_LINES_OF_TEXT | 11, 11 };
+}
+@object GenTriggerClass ZBestClear = {
+    GI_visMoniker = "L\232schen";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_CLEAR_BEST;
+    HINT_SEEK_REPLY_BAR;
+}
+@object GenTriggerClass ZBestOK = {
+    GI_visMoniker = @VMO_CANCEL, "OK";
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE;
+    HINT_SEEK_REPLY_BAR;
+    HINT_DEFAULT_DEFAULT_ACTION;
+}
+
+/* Rueckfrage; "Abbrechen" fuegt GEOS bei GIT_COMMAND selbst an */
+@object GenInteractionClass ZAskDialog = {
+    GI_visMoniker = "Zauberw\237rfel";
+    GI_comp = @ZAskText, @ZAskYes;
+    GII_type = GIT_COMMAND;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_MODAL | GIA_NOT_USER_INITIATABLE;
+}
+@object GenGlyphClass ZAskText = {
+    GI_visMoniker = "Das angefangene Spiel aufgeben?";
+}
+@object GenTriggerClass ZAskYes = {
+    GI_visMoniker = "Aufgeben";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_ASK_YES;
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE;
+    HINT_SEEK_REPLY_BAR;
+}
+
+/* ---------- Zug ---------- */
+
+@object GenInteractionClass ZMoveMenu = {
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GI_visMoniker = 'Z', "Zug";
+    GI_comp = @ZUndoTrigger, @ZRedoTrigger, @ZDemoTrigger;
+    GII_visibility = GIV_POPUP;
+}
+@object GenTriggerClass ZUndoTrigger = {
+    GI_visMoniker = 'Z', "Zug zur\237ck";
+    GI_kbdAccelerator = control 'z';
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_UNDO;
+}
+@object GenTriggerClass ZRedoTrigger = {
+    GI_visMoniker = 'v', "Zug vor";
+    GI_kbdAccelerator = control 'y';
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_REDO;
+}
+@object GenTriggerClass ZDemoTrigger = {
+    GI_visMoniker = 'A', "Alles zur\237cklaufen lassen";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_DEMO;
+}
+
+/* ---------- Optionen ---------- */
+
+@object GenInteractionClass ZOptMenu = {
+    GI_visMoniker = 'O', "Optionen";
+    GI_comp = @ZOptList, @ZSpeedMenu;
+    GII_visibility = GIV_POPUP;
+}
+@object GenBooleanGroupClass ZOptList = {
+    GI_comp = @ZOptWide, @ZOptBack, @ZOptSound;
+    GBGI_selectedBooleans = OPT_SOUND | OPT_BACK;
+    GBGI_destination = @ZPanel;
+    GBGI_applyMsg = MSG_ZN_SET_OPTIONS;
+}
+@object GenBooleanClass ZOptWide = {
+    GI_visMoniker = 'M', "Mehrere Ebenen zugleich (W)";
+    GBI_identifier = OPT_WIDE;
+}
+@object GenBooleanClass ZOptBack = {
+    GI_visMoniker = 'R', "R\237ckseite zeigen";
+    GBI_identifier = OPT_BACK;
+}
+@object GenBooleanClass ZOptSound = {
+    GI_visMoniker = 'T', "T\232ne";
+    GBI_identifier = OPT_SOUND;
+}
+@object GenInteractionClass ZSpeedMenu = {
+    GI_visMoniker = 'e', "Tempo der Drehung";
+    GI_comp = @ZSpeedList;
+    GII_visibility = GIV_POPUP;
+}
+/* Reihenfolge wie degPerTick in Advance (zspiel.goh) */
+@object GenItemGroupClass ZSpeedList = {
+    GI_comp = @ZSpeed0, @ZSpeed1, @ZSpeed2, @ZSpeed3;
+    GIGI_selection = 1;
+    GIGI_destination = @ZPanel;
+    GIGI_applyMsg = MSG_ZN_SET_SPEED;
+}
+@object GenItemClass ZSpeed0 = { GI_visMoniker = 'L', "Langsam"; GII_identifier = 0; }
+@object GenItemClass ZSpeed1 = { GI_visMoniker = 'N', "Normal";  GII_identifier = 1; }
+@object GenItemClass ZSpeed2 = { GI_visMoniker = 'S', "Schnell"; GII_identifier = 2; }
+@object GenItemClass ZSpeed3 = { GI_visMoniker = 'o', "Sofort";  GII_identifier = 3; }
+
+/* ---------- Anzeige und Knopfleiste ---------- */
+
+/* Die Ansicht waechst mit dem Fenster. GVA_SEND_ALL_KBD_CHARS fehlt mit
+ * Absicht: So wertet sie Menuekuerzel (Strg, Alt) selbst aus, und alle
+ * anderen Tasten gehen an ZContent. */
+@object GenViewClass ZView = {
+    GVI_content = @ZContent;
+    GVI_attrs = @default | GVA_FOCUSABLE;
+    GVI_color = { C_LIGHT_CYAN, 0, 0, 0 };
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_EXPAND_HEIGHT_TO_FIT_PARENT;
+    HINT_INITIAL_SIZE = { SST_PCT_OF_FIELD_WIDTH | PCT_75,
+                          SST_PCT_OF_FIELD_HEIGHT | PCT_65, 0 };
+    HINT_MINIMUM_SIZE = { SST_PIXELS | MIN_VIEW_W, SST_PIXELS | MIN_VIEW_H, 0 };
+    HINT_DEFAULT_FOCUS;
+    HINT_DEFAULT_TARGET;
+}
+
+/* Knoepfe, die gerade nichts bewirken, graut UpdateButtons aus. */
+@object GenInteractionClass ZToolbar = {
+    GI_comp = @ZSizeValue, @ZBMix, @ZBUndo, @ZBRedo, @ZBDemo;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_FULL_JUSTIFY_CHILDREN_HORIZONTALLY;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+}
+@object GenValueClass ZSizeValue = {
+    GI_visMoniker = "Ebenen:";
+    GVLI_minimum = MakeWWFixed(MIN_N);
+    GVLI_maximum = MakeWWFixed(MAX_N);
+    GVLI_increment = MakeWWFixed(1);
+    GVLI_value = MakeWWFixed(3);
+    GVLI_destination = @ZPanel;
+    GVLI_applyMsg = MSG_ZN_SET_SIZE_VALUE;
+}
+@object GenTriggerClass ZBMix = {
+    GI_visMoniker = "Mischen";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_MIX;
+}
+@object GenTriggerClass ZBUndo = {
+    GI_visMoniker = "Zug zur\237ck";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_UNDO;
+}
+@object GenTriggerClass ZBRedo = {
+    GI_visMoniker = "Zug vor";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_REDO;
+}
+@object GenTriggerClass ZBDemo = {
+    GI_visMoniker = "Alles zur\237ck";
+    GTI_destination = @ZPanel;  GTI_actionMsg = MSG_ZN_DEMO;
+}
+
+@end Interface;
+
+/* Inhalt der Ansicht: immer so gross wie sie, mit ZPanel als Kind */
+@start Content;
+
+@object ZContentClass ZContent = {
+    VCI_comp = @ZPanel;
+    VCNI_view = ZView;
+    VCNI_attrs = @default | VCNA_SAME_WIDTH_AS_VIEW | VCNA_SAME_HEIGHT_AS_VIEW;
+}
+@object ZPanelClass ZPanel = {
+}
+
+@end Content;
+
+/***********************************************************************
+ *              Globaler Zustand
+ ***********************************************************************/
+
+/* Spiel */
+static Boolean sScrambled;              /* gemischt und noch nicht geloest */
+static Boolean sHelped;                 /* Ruecklauf benutzt: kein Rekord */
+static word    sMoves;
+static dword   sPlayTicks;              /* Spielzeit in 1/60 Sekunde */
+static Boolean sClockOn;                /* die Spielzeit laeuft */
+static word    sLayer = 1;              /* Ebene fuer die Tastatur */
+static word    sAsk;                    /* ASK_..., wartet auf Antwort */
+
+/* Bewegungen (neben der Drehung selbst, siehe zgeo.goh) */
+static word    sMix;                    /* noch so viele Zuege mischen */
+static Boolean sDemo;                   /* alles laeuft zurueck */
+static sword   sSpin;                   /* Ehrenrunde: noch so viel Grad */
+
+/* Bestleistungen je Groesse; moves = 0: noch keine */
+typedef struct {
+    dword sec;
+    word  moves;
+} Best;
+static Best    sBest[MAX_N + 1];
+
+/* Einstellungen */
+static word    sOpts = OPT_SOUND | OPT_BACK;
+static word    sSpeed = 1;
+static Boolean sRgb;                    /* mindestens 256 Farben */
+
+/* Die beiden Bilder des Wuerfels */
+#define PIC_MAIN    0
+#define PIC_BACK    1                   /* klein, von hinten */
+#define NUM_PICS    2
+typedef struct {
+    sword l, t, side;           /* Lage; side = 0: nicht zu sehen */
+} Pic;
+static Pic     pic[NUM_PICS];
+
+/* Zeichnen */
+static GStateHandle curGs;              /* hierhin malen alle Funktionen */
+static sword   orgX, orgY;              /* Ecke der Flaeche im Fenster */
+static sword   sW = MIN_VIEW_W, sH = MIN_VIEW_H;
+static Boolean sOpen;                   /* Fenster ist zu sehen */
+static Boolean sDirty;                  /* grosses Bild neu malen */
+static Boolean sBackDirty;              /* kleines Bild neu malen */
+static word    sFields;                 /* Felder der Leiste neu malen */
+static optr    sNote;                   /* Mitteilung in der Leiste */
+
+/* Zeitgeber */
+static TimerHandle sTimer;
+static word    sTimerId;
+static Boolean sTimerOn;
+static dword   sLast;                   /* TimerGetCount beim letzten Tick */
+
+/* Text aus StringsUI. Der Block ist gesperrt, solange das Programm laeuft
+ * (siehe MSG_GEN_PROCESS_OPEN_APPLICATION), darum gilt der Zeiger immer. */
+#define STR(o)      ((char *) LMemDeref(o))
+
+static void WriteSettings(void);        /* zspiel.goh */
+
+@include "zkern.goh"
+@include "zgeo.goh"
+@include "zklang.goh"
+@include "zbild.goh"
+@include "zspiel.goh"
+
+/***********************************************************************
+ *              Zeitgeber
+ ***********************************************************************/
+
+/* Naechsten Tick bestellen, falls es etwas zu tun gibt: gleich, wenn sich
+ * etwas bewegt oder neu zu malen ist, sonst fuer die Uhr in 1/6 Sekunde.
+ * Der Zeitgeber laeuft nur einmal ab; so stauen sich auf langsamen
+ * Rechnern keine Nachrichten. */
+static void
+ArmTimer(void)
+{
+    Boolean soon = Moving() || sDirty || sFields || (sBackDirty && sDrag != DR_VIEW);
+
+    if (!sOpen || (!soon && !sClockOn)) return;
+    if (sTimerOn) {
+        if (!soon) return;
+        TimerStop(sTimer, sTimerId);
+    }
+    sTimerOn = TRUE;
+    sTimer = TimerStart(TIMER_EVENT_ONE_SHOT, @ZPanel, soon ? 1 : 10,
+                        MSG_ZN_TICK, 0, &sTimerId);
+}
+
+static void
+StopTimer(void)
+{
+    if (sTimerOn) TimerStop(sTimer, sTimerId);
+    sTimerOn = FALSE;
+}
+
+/***********************************************************************
+ *              Prozess: Start, Ende, Klang
+ ***********************************************************************/
+
+/***********************************************************************
+ *              MSG_GEN_PROCESS_OPEN_APPLICATION (ZProcessClass)
+ ***********************************************************************
+ * ZWECK:       Programmstart: Texte sperren, Einstellungen und letzten
+ *              Stand lesen, Klaenge anmelden, Farbtiefe feststellen.
+ * AUFGERUFEN:  System beim Programmstart
+ * PARAMETER:   attachFlags, launchBlock, extraState (nicht benutzt)
+ ***********************************************************************/
+@method ZProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    DisplayScheme ds;
+    byte          dc;
+
+    MemLock(OptrToHandle(@StrZuege));
+    sNote = @StrHinweis;
+    ReadSettings();
+    SoundInit();
+    @call ZApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    dc = (ds.DS_displayType & DT_DISP_CLASS) >> DT_DISP_CLASS_OFFSET;
+    sRgb = (dc == DC_COLOR_8 || dc == DC_CF_RGB);
+    InitPixels();
+    LoadGame();
+
+    @callsuper();
+
+    @call ZSizeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sN, FALSE);
+    @call ZSizeValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(sN, FALSE);
+    @call ZSpeedList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sSpeed, FALSE);
+    @call ZOptList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(sOpts, 0);
+}
+
+/***********************************************************************
+ *              MSG_GEN_PROCESS_CLOSE_APPLICATION (ZProcessClass)
+ ***********************************************************************
+ * ZWECK:       Programmende: Stand und Einstellungen sichern, Klaenge
+ *              freigeben. Das Fenster ist da schon zu.
+ * AUFGERUFEN:  System beim Programmende
+ * RUECKGABE:   MemHandle der Oberklasse
+ ***********************************************************************/
+@method ZProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    StopTimer();
+    SaveGame();
+    WriteSettings();
+    SoundExit();
+    MemUnlock(OptrToHandle(@StrZuege));
+    return @callsuper();
+}
+
+/* Klang spielen: hier im Prozess-Thread, dem die Klaenge gehoeren */
+@method ZProcessClass, MSG_ZP_SOUND
+{
+    PlaySound(snd);
+}
+
+/***********************************************************************
+ *              Inhalt (ZContentClass): Fenster und Tastatur
+ ***********************************************************************/
+
+/* Ansicht geoeffnet: Groesse merken, ab jetzt darf gezeichnet werden */
+@method ZContentClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    sW = viewWidth;
+    sH = viewHeight;
+    Layout();
+    @callsuper();
+    sOpen = TRUE;
+    sLast = TimerGetCount();
+    ArmTimer();
+}
+
+/* Ansicht geschlossen (Programmende oder verkleinert): laufende Drehung
+ * beenden, Uhr anhalten, Speicher freigeben */
+@method ZContentClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    sOpen = FALSE;
+    StopTimer();
+    if (sDrag == DR_TURN) MouseUp();
+    sDrag = DR_NONE;
+    StopShow();
+    FinishTurn();
+    while (sMix) Advance(1);
+    sClockOn = FALSE;
+    BufFree();
+    @callsuper();
+}
+
+/* Fenstergroesse geaendert: alles neu aufteilen */
+@method ZContentClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    sW = viewWidth;
+    sH = viewHeight;
+    Layout();
+    @callsuper();
+    @call ZPanel::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID | VOF_IMAGE_INVALID,
+                                       VUM_NOW);
+}
+
+/* Taste: ohne Alt/Strg zuerst dem Wuerfel anbieten. Was er nicht kennt,
+ * bekommt die Oberklasse. */
+@method ZContentClass, MSG_META_KBD_CHAR
+{
+    if (!(flags & CF_RELEASE) && !(flags & CF_STATE_KEY) &&
+        !((flags >> 8) & (SS_LALT | SS_RALT | SS_LCTRL | SS_RCTRL))) {
+        if (@call ZPanel::MSG_ZN_KEY(character, flags)) return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *              Zeichenflaeche (ZPanelClass)
+ ***********************************************************************/
+
+/* Groesse: so gross wie die Ansicht */
+@method ZPanelClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(sW, sH);
+}
+
+/* GEOS will die Flaeche neu gezeichnet haben */
+@method ZPanelClass, MSG_VIS_DRAW
+{
+    orgX = pself->VI_bounds.R_left;
+    orgY = pself->VI_bounds.R_top;
+    curGs = gstate;
+    GrSaveState(gstate);
+    GrApplyTranslation(gstate, MakeWWFixed(orgX), MakeWWFixed(orgY));
+    PaintAll();
+    GrRestoreState(gstate);
+    curGs = NullHandle;
+}
+
+/***********************************************************************
+ *              MSG_ZN_TICK (ZPanelClass)
+ ***********************************************************************
+ * ZWECK:       Der Herzschlag: Bewegungen und Uhr um die vergangene Zeit
+ *              weiterrechnen, Geaendertes zeichnen, naechsten Tick
+ *              bestellen, solange noetig.
+ * AUFGERUFEN:  Zeitgeber, siehe ArmTimer
+ ***********************************************************************/
+@method ZPanelClass, MSG_ZN_TICK
+{
+    dword   now = TimerGetCount();
+    word    t = (now - sLast > 60) ? 60 : (word) (now - sLast);
+    Boolean back;
+
+    sTimerOn = FALSE;
+    if (!sOpen) return;
+    sLast = now;
+    Advance(t ? t : 1);
+    /* das kleine Bild erst, wenn Ruhe ist */
+    back = sBackDirty && !Moving() && !sTurnOn && sDrag != DR_VIEW;
+    DrawChanges(back);
+    if (back) sBackDirty = FALSE;
+    ArmTimer();
+}
+
+/* Nach jeder Eingabe: Stand die Uhr, beginnt die Zeit jetzt neu */
+static void
+Wake(void)
+{
+    if (!sTimerOn) sLast = TimerGetCount();
+    ArmTimer();
+}
+
+/***********************************************************************
+ *              Maus und Tastatur
+ ***********************************************************************/
+
+/* linke Taste: am Stein ziehen dreht die Ebene, daneben die Ansicht */
+@method ZPanelClass, MSG_META_START_SELECT
+{
+    retVal->flags = MRF_PROCESSED;
+    @send ZView::MSG_META_GRAB_FOCUS_EXCL();
+    if (MouseDown(xPosition - pself->VI_bounds.R_left,
+                  yPosition - pself->VI_bounds.R_top, TRUE)) {
+        @call self::MSG_VIS_GRAB_MOUSE();   /* auch ausserhalb verfolgen */
+    }
+    Wake();
+}
+
+/* rechte Taste: immer die Ansicht */
+@method ZPanelClass, MSG_META_START_MOVE_COPY, MSG_META_START_FEATURES
+{
+    retVal->flags = MRF_PROCESSED;
+    if (MouseDown(xPosition - pself->VI_bounds.R_left,
+                  yPosition - pself->VI_bounds.R_top, FALSE)) {
+        @call self::MSG_VIS_GRAB_MOUSE();
+    }
+    Wake();
+}
+
+@method ZPanelClass, MSG_META_PTR
+{
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if (sDrag != DR_NONE) {
+        DragTo(xPosition - pself->VI_bounds.R_left,
+               yPosition - pself->VI_bounds.R_top);
+        Wake();
+    }
+}
+
+@method ZPanelClass, MSG_META_END_SELECT, MSG_META_END_MOVE_COPY, MSG_META_END_FEATURES
+{
+    retVal->flags = MRF_PROCESSED;
+    if (sDrag != DR_NONE) {
+        @call self::MSG_VIS_RELEASE_MOUSE();
+        MouseUp();
+        Wake();
+    }
+}
+
+/* Taste aus MSG_META_KBD_CHAR. RUECKGABE: TRUE = verbraucht */
+@method ZPanelClass, MSG_ZN_KEY
+{
+    Boolean used = HandleKey(character,
+                             ((flags >> 8) & (SS_LSHIFT | SS_RSHIFT)) != 0,
+                             (flags & CF_FIRST_PRESS) != 0);
+    Wake();
+    return used;
+}
+
+/***********************************************************************
+ *              Menues und Knoepfe
+ ***********************************************************************/
+
+/* Danach gehoert die Tastatur wieder dem Wuerfel */
+static void
+Done(void)
+{
+    @send ZView::MSG_META_GRAB_FOCUS_EXCL();
+    Wake();
+}
+
+@method ZPanelClass, MSG_ZN_MIX
+{
+    AskMix(ASK_MIX);
+    Done();
+}
+@method ZPanelClass, MSG_ZN_RESET
+{
+    AskMix(ASK_RESET);
+    Done();
+}
+@method ZPanelClass, MSG_ZN_ASK_YES
+{
+    DoAsk();
+    Done();
+}
+@method ZPanelClass, MSG_ZN_UNDO
+{
+    if (!sMix) Undo();
+    Done();
+}
+@method ZPanelClass, MSG_ZN_REDO
+{
+    if (!sMix) Redo();
+    Done();
+}
+@method ZPanelClass, MSG_ZN_DEMO
+{
+    ToggleDemo();
+    Done();
+}
+@method ZPanelClass, MSG_ZN_HOME
+{
+    StopShow();
+    SetView(YAW0, PITCH0);
+    Done();
+}
+
+@method ZPanelClass, MSG_ZN_BEST
+{
+    FillBest();
+    @call ZBestDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+@method ZPanelClass, MSG_ZN_CLEAR_BEST
+{
+    memset(sBest, 0, sizeof(sBest));
+    WriteSettings();
+    FillBest();
+}
+
+/* Groesse aus dem Menue ... */
+@method ZPanelClass, MSG_ZN_SET_SIZE
+{
+    SetSize(sMix ? sN : selection);
+    Done();
+}
+/* ... und aus dem Feld "Ebenen"; die ganze Zahl steht im oberen Wort */
+@method ZPanelClass, MSG_ZN_SET_SIZE_VALUE
+{
+    SetSize(sMix ? sN : (word) (value >> 16));
+    Done();
+}
+
+@method ZPanelClass, MSG_ZN_SET_SPEED
+{
+    if (selection < NUM_SPEEDS) sSpeed = selection;
+}
+
+/* Optionen: Mit oder ohne Rueckseite teilt sich das Fenster anders auf */
+@method ZPanelClass, MSG_ZN_SET_OPTIONS
+{
+    word diff = sOpts ^ selectedBooleans;
+
+    sOpts = selectedBooleans;
+    sFields |= 1 << FLD_LAYER;
+    if (diff & OPT_BACK) {
+        Layout();
+        @call self::MSG_VIS_MARK_INVALID(VOF_IMAGE_INVALID, VUM_NOW);
+    }
+    Done();
+}
