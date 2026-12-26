@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  PROJEKT:   Zauberwuerfel 1.1 fuer FreeGEOS
  *  DATEI:     zklang.goh  -  Klaenge ueber die Sound-Bibliothek
  *
  *  Der Wuerfel (UI-Thread) ruft Snd(SND_...) auf; das schickt eine

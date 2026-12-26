@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  PROJEKT:   Zauberwuerfel 1.1 fuer FreeGEOS
  *  DATEI:     zwuerf.goc  -  Hauptdatei: Klassen, Oberflaeche, Nachrichten
  *
  *  Der Drehwuerfel mit 2x2x2 bis 12x12x12 Steinen, raeumlich gezeichnet
@@ -35,6 +35,7 @@
 #include <string.h>
 #include <input.h>
 #include <initfile.h>
+#include <thread.h>
 #include <timer.h>
 #include <file.h>
 
@@ -44,6 +45,7 @@
 
 #define HELP_FILE   "Zauberw\237rfel Hilfe" /* USERDATA\HELP */
 #define INI_CAT     "Zauberwuerfel"         /* Abschnitt in GEOS.INI */
+#define DAT_FILE    "ZWUERF.DAT"            /* Bestzeiten, in USERDATA */
 
 #define MIN_N       2           /* kleinster und groesster Wuerfel */
 #define MAX_N       12
@@ -86,6 +88,8 @@
 /* Rueckfrage ZAskDialog: was danach geschehen soll (sAsk) */
 #define ASK_MIX     0
 #define ASK_RESET   1
+
+@include "datei.goh"            /* ReadBlock, WriteBlock: Daten in DAT_FILE */
 
 /***********************************************************************
  *              Klassen
@@ -214,7 +218,7 @@
     HINT_MINIMUM_SIZE = { SST_PIXELS | 240, 0, 0 };     /* ganzer Titel */
 }
 @object GenGlyphClass ZAboutLine1 = { GI_visMoniker = "Zauberw\237rfel"; }
-@object GenGlyphClass ZAboutLine2 = { GI_visMoniker = "Version 1.0"; }
+@object GenGlyphClass ZAboutLine2 = { GI_visMoniker = "Version 1.1"; }
 @object GenGlyphClass ZAboutLogoGlyph = { GI_visMoniker = list { @ZAboutLogo }; }
 @object GenGlyphClass ZAboutLine4 = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
 @object GenGlyphClass ZAboutLine5 = { GI_visMoniker = "Johannes M\232ller, Syhra"; }

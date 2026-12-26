@@ -41,7 +41,7 @@ animiert. FreeGEOS-Fassung von
   `Zauberwuerfel 2` bis `12` in `PRIVDATA`).
 - Der Verlauf fasst 3000 Züge. Danach vergisst er die ältesten, und
   *Alles zurück* ist nicht mehr möglich.
-- Bestzeiten und Optionen stehen in `GEOS.INI` unter `[Zauberwuerfel]`.
+- Bestzeiten stehen in `USERDATA\ZWUERF.DAT`, die Optionen in `GEOS.INI` unter `[Zauberwuerfel]`.
 - *Optionen → Tempo der Drehung → Sofort* schaltet die Animation ab.
 
 ## Quelltext
@@ -55,6 +55,7 @@ animiert. FreeGEOS-Fassung von
 | `zspiel.goh` | Ablauf, Maus, Tastatur, Spielstände, Bestzeiten |
 | `zklang.goh` | Klänge |
 | `zicon.goh` | Programmsymbol, erzeugt von `tools/make_icon.py` |
+| `datei.goh` | Datenblöcke in `USERDATA\ZWUERF.DAT`; in mehreren Programmen gleich |
 
 Alle Texte liegen in Ressourcen und lassen sich im ResEdit übersetzen. Noch
 größere Würfel: `MAX_N` in `zwuerf.goc` erhöhen. Bis 15 reicht das Format der
@@ -81,5 +82,11 @@ Kennung `ZWRF`, Hersteller-ID 16506.
   und 256 Farben, VGA 640 x 480 mit 16 Farben.
 - Noch nicht geprüft: die Klänge (Testrechner ohne Ton) und die
   Fehlerprüf-Version, die einen EC-Kernel braucht.
+
+## Änderungen
+
+- 1.1: Bestzeiten stehen nicht mehr in der `GEOS.INI`, sondern in `USERDATA\ZWUERF.DAT`. Die
+  `GEOS.INI` darf höchstens 25 000 Bytes groß werden, sonst startet FreeGEOS nicht.
+  Alte Einträge ziehen beim ersten Start von selbst um.
 
 2026 © Johannes Möller, Syhra – Apache-Lizenz 2.0

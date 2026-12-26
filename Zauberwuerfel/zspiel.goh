@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  PROJEKT:   Zauberwuerfel 1.1 fuer FreeGEOS
  *  DATEI:     zspiel.goh  -  Ablauf: drehen, mischen, vorfuehren, Maus,
  *                            Tastatur, Spielstaende, Bestzeiten
  *
@@ -727,7 +727,7 @@ SetSize(word n)
 }
 
 /***********************************************************************
- *              Einstellungen und Bestzeiten in GEOS.INI
+ *              Einstellungen (GEOS.INI) und Bestzeiten (DAT_FILE)
  ***********************************************************************/
 
 static void
@@ -740,8 +740,7 @@ ReadSettings(void)
         w >= MIN_N && w <= MAX_N) sN = w;
     if (!InitFileReadInteger(INI_CAT, "Optionen", &w)) sOpts = w;
     if (!InitFileReadInteger(INI_CAT, "Tempo", &w) && w < NUM_SPEEDS) sSpeed = w;
-    if (InitFileReadDataBuffer(INI_CAT, "Bestzeiten", sBest, sizeof(sBest), &w) ||
-        w != sizeof(sBest)) memset(sBest, 0, sizeof(sBest));
+    if (!ReadBlock("Bestzeiten", sBest, sizeof(sBest))) memset(sBest, 0, sizeof(sBest));
 }
 
 static void
@@ -750,7 +749,7 @@ WriteSettings(void)
     InitFileWriteInteger(INI_CAT, "Groesse", sN);
     InitFileWriteInteger(INI_CAT, "Optionen", sOpts);
     InitFileWriteInteger(INI_CAT, "Tempo", sSpeed);
-    InitFileWriteData(INI_CAT, "Bestzeiten", sBest, sizeof(sBest));
+    WriteBlock("Bestzeiten", sBest, sizeof(sBest));
     InitFileCommit();
 }
 

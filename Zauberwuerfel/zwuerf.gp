@@ -1,6 +1,6 @@
 ##############################################################################
 #
-#  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+#  PROJEKT:   Zauberwuerfel 1.1 fuer FreeGEOS
 #  DATEI:     zwuerf.gp  -  Geode-Parameter fuer den GLUE-Linker
 #
 ##############################################################################
@@ -33,6 +33,7 @@ resource StringsUI    lmem read-only shared
 resource CoreCode     code read-only shared
 resource DrawCode     code read-only shared
 resource GameCode     code read-only shared
+resource DatCode      code read-only shared
 
 export ZContentClass
 export ZPanelClass

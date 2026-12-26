@@ -1,4 +1,4 @@
-ZAUBERWöRFEL 1.0 FöR FREEGEOS
+ZAUBERWöRFEL 1.1 FöR FREEGEOS
 =============================
 
 Der DrehwÅrfel von 2x2x2 bis 12x12x12.

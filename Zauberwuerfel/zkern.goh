@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:   Zauberwuerfel 1.0 fuer FreeGEOS
+ *  PROJEKT:   Zauberwuerfel 1.1 fuer FreeGEOS
  *  DATEI:     zkern.goh  -  der Wuerfel selbst: Steine, Zuege, Verlauf
  *
  *  Reine Rechnung ohne GEOS-Aufrufe; laesst sich darum auch auf dem PC
